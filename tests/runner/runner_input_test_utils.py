@@ -92,6 +92,7 @@ def _make_runner(
     runner._routed_experts = None
     runner._dp_vocab_logits = False  # noqa: SLF001 -- runner stub state
     runner._pp_topk_buffer = None  # noqa: SLF001 -- runner stub state
+    runner._uses_rpa_smem_page_table = True
     runner.dp_size = dp_size
     runner.dp_rank = dp_rank
     runner.scheduler_config = SimpleNamespace(async_scheduling=False)

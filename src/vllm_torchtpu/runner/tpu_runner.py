@@ -742,6 +742,7 @@ class TPUModelRunner(GPUModelRunner):
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
+    _uses_rpa_smem_page_table: bool = True
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
@@ -6453,6 +6454,17 @@ class TPUModelRunner(GPUModelRunner):
         self._prompt_logprobs_unsupported = self._prompt_logprobs_unsupported_reason()
         if self.is_pooling_model:
             self._resolve_static_pooler()
+        if isinstance(self.model, utils.RpaSmemPageTableModel):
+            self._uses_rpa_smem_page_table = self.model.uses_rpa_smem_page_table
+            if not self._uses_rpa_smem_page_table:
+                self._refresh_smem_request_caps()
+                logger.info_once(
+                    "Model %s opted out of RPA SMEM page-table request caps; "
+                    "refreshed request caps to max_model_len=%d, most_model_len=%s.",
+                    type(self.model).__name__,
+                    self.num_reqs_max_model_len,
+                    self.num_reqs_most_model_len,
+                )
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it
@@ -9494,19 +9506,27 @@ class TPUModelRunner(GPUModelRunner):
             return cdiv(model_len, self.block_size)
 
         max_num_local_reqs = self.max_num_local_reqs
-        self.num_reqs_max_model_len = min(
-            PallasAttentionBackend.get_max_num_seqs_for_pages(widest_table(None)),
-            max_num_local_reqs,
-            self.max_num_tokens,
-        )
-        self.num_reqs_most_model_len = None
-        if self.most_model_len is not None:
-            pages = widest_table(self.most_model_len)
-            self.num_reqs_most_model_len = min(
-                PallasAttentionBackend.get_max_num_seqs_for_pages(pages),
+        if self._uses_rpa_smem_page_table:
+            self.num_reqs_max_model_len = min(
+                PallasAttentionBackend.get_max_num_seqs_for_pages(widest_table(None)),
                 max_num_local_reqs,
                 self.max_num_tokens,
             )
+        else:
+            self.num_reqs_max_model_len = min(max_num_local_reqs, self.max_num_tokens)
+        self.num_reqs_most_model_len = None
+        if self.most_model_len is not None:
+            pages = widest_table(self.most_model_len)
+            if self._uses_rpa_smem_page_table:
+                self.num_reqs_most_model_len = min(
+                    PallasAttentionBackend.get_max_num_seqs_for_pages(pages),
+                    max_num_local_reqs,
+                    self.max_num_tokens,
+                )
+            else:
+                self.num_reqs_most_model_len = min(
+                    max_num_local_reqs, self.max_num_tokens
+                )
             self.num_blocks_per_most_len_req = pages
         self._attention_capacity.clear()
         self._decode_device_cache_key = None

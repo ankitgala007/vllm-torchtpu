@@ -448,3 +448,16 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
         else:
             out = out + 0
     return out
+
+
+class RpaSmemPageTableModel:
+    """Mixin declaring whether attention kernels load full page tables in SMEM.
+
+    Setting ``uses_rpa_smem_page_table = False`` tells ``TPUModelRunner`` to
+    skip the ``PallasAttentionBackend.get_max_num_seqs_for_pages`` request caps
+    on ``num_reqs_max_model_len`` and ``num_reqs_most_model_len``. A model may
+    set this to ``False`` only when none of its (or its paired drafter's)
+    attention kernels prefetch full block tables into TPU SMEM.
+    """
+
+    uses_rpa_smem_page_table: bool = True
