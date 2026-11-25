@@ -75,6 +75,7 @@ from .specs import (
     ProvenanceTag,
     ScopeEstimate,
     WorkloadSpec,
+    format_measurements_source,
     load_measurements,
 )
 from .vmem import (
@@ -2166,6 +2167,7 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         core_blockers=core_blockers,
         core_ready=core_ready,
         core_ready_scope=bundle.core_ready_scope,
+        measurements_source=format_measurements_source(inputs.measurements_data),
     )
 
 
@@ -2491,4 +2493,5 @@ def search_layer_groups(
         else None,
         candidates=ordered,
         note=LAYER_GROUP_PRICING_NOTE,
+        measurements_source=format_measurements_source(measurements_data),
     )
