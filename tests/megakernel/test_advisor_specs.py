@@ -353,6 +353,48 @@ def test_load_measurements_bundled_uses_requested_chip() -> None:
         specs.load_measurements("bundled", chip_name="v6e")
 
 
+def test_load_measurements_rejects_mismatched_source_chip(tmp_path: Path) -> None:
+    """Verify measurements with a different source.chip fail with config error."""
+    v6e_file = tmp_path / "v6e_measurements.json"
+    v6e_file.write_text(
+        json.dumps(
+            {
+                "schema": constants.MEASUREMENTS_SCHEMA,
+                "source": {"kind": "perfetto", "file": "v6e.json", "chip": "v6e"},
+                "launch_gap_us": {"p50": 2.0, "p90": 3.0, "n": 10},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(errors.MegakernelConfigError, match="v6e"):
+        specs.load_measurements(v6e_file, chip_name="tpu7x")
+    v6e_loaded = specs.load_measurements(v6e_file, chip_name="v6e")
+    with pytest.raises(errors.MegakernelConfigError, match="v6e"):
+        specs.load_measurements(v6e_loaded, chip_name="tpu7x")
+
+
+def test_load_measurements_accepts_matching_chip_aliases_and_records_source_chip() -> (
+    None
+):
+    """Verify alias-equivalent source.chip loads and populates source_chip."""
+    alias_loaded = specs.load_measurements(
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {"kind": "perfetto", "file": "alias.json", "chip": "7x"},
+        },
+        chip_name="tpu7x",
+    )
+    assert alias_loaded.source_chip == "7x"
+    omitted_loaded = specs.load_measurements(
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {"kind": "xplane", "file": "legacy.pb"},
+        },
+        chip_name="v6e",
+    )
+    assert omitted_loaded.source_chip == ""
+
+
 def test_hf_config_geometry_validation_fails_closed() -> None:
     """Verify invalid geometry, int parsing, linear counts, and dtypes fail closed."""
     bad_kv_cfg = load_qwen35_snapshot_config()

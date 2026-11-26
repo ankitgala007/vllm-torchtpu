@@ -219,13 +219,18 @@ def _checked_int(val: object, field_name: str, *, lo: int = 0) -> int:
     return num
 
 
+def _normalize_chip_name(chip_name: str) -> str:
+    """Normalize chip name aliases and megacore/tpu_ affixes to canonical form."""
+    raw = chip_name.strip().lower().removeprefix("tpu_").removesuffix("_megacore")
+    return CHIP_ALIASES.get(raw, raw)
+
+
 def public_calibration_path(
     chip_name: str = "tpu7x", *, calibration_dir: Path | None = None
 ) -> Path | None:
     """Return path to bundled architectural priors JSON for `chip_name` if present."""
     base_dir = CALIBRATION_DIR if calibration_dir is None else calibration_dir
-    raw = chip_name.strip().lower().removeprefix("tpu_").removesuffix("_megacore")
-    candidate = base_dir / f"{CHIP_ALIASES.get(raw, raw)}_public.json"
+    candidate = base_dir / f"{_normalize_chip_name(chip_name)}_public.json"
     return candidate if candidate.is_file() else None
 
 
@@ -287,6 +292,7 @@ class MeasurementsData:
     source_kind: str = "trace"
     source_image: str = ""
     source_scope: str = ""
+    source_chip: str = ""
     launch_gap_p50_us: float | None = None
     launch_gap_p90_us: float | None = None
     launch_gap_n: int = 0
@@ -312,7 +318,7 @@ def format_measurements_source(measurements: MeasurementsData | None) -> str:
 
 def _parse_measurements_source(
     payload: Mapping[str, object], file_label: str
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, str, str]:
     """Parse and validate the `source` metadata block in measurements JSON."""
     source_map = optional_mapping(payload.get("source"), "source")
     kind = scalar_str(source_map.get("kind", "trace"), "source.kind")
@@ -324,7 +330,22 @@ def _parse_measurements_source(
             f"source.scope must be one of {sorted(VALID_SOURCE_SCOPES)}, got {scope!r}"
         )
         raise errors.MegakernelConfigError(msg)
-    return f"{kind}:{src_file}", kind, image, scope
+    chip = scalar_str(source_map.get("chip", ""), "source.chip").strip()
+    return f"{kind}:{src_file}", kind, image, scope, chip
+
+
+def _validate_source_chip(source_chip: str, chip_name: str) -> None:
+    """Reject non-empty `source.chip` values that differ from `chip_name`."""
+    if not source_chip:
+        return
+    resolved_source = _normalize_chip_name(source_chip)
+    resolved_target = _normalize_chip_name(chip_name)
+    if resolved_source != resolved_target:
+        msg = (
+            f"Measurements source.chip {source_chip!r} ({resolved_source}) "
+            f"does not match requested chip {chip_name!r} ({resolved_target})"
+        )
+        raise errors.MegakernelConfigError(msg)
 
 
 def _parse_one_collective_call(idx: int, entry: Mapping[str, object]) -> CollectiveCall:
@@ -484,6 +505,7 @@ def _parse_step_time(
 def load_measurements(target: object, *, chip_name: str = "tpu7x") -> MeasurementsData:
     """Load and validate an `advisor.measurements.v1` JSON file or mapping."""
     if type(target) is MeasurementsData:
+        _validate_source_chip(target.source_chip, chip_name)
         return target
     payload, file_label = _load_measurements_payload(target, chip_name)
     if payload.get("schema") != MEASUREMENTS_SCHEMA:
@@ -492,9 +514,10 @@ def load_measurements(target: object, *, chip_name: str = "tpu7x") -> Measuremen
             f"expected {MEASUREMENTS_SCHEMA!r}"
         )
         raise errors.MegakernelConfigError(msg)
-    src_desc, src_kind, src_image, src_scope = _parse_measurements_source(
+    src_desc, src_kind, src_image, src_scope, src_chip = _parse_measurements_source(
         payload, file_label
     )
+    _validate_source_chip(src_chip, chip_name)
     lg_p50, lg_p90, lg_n = _parse_nonneg_quantiles(payload, "launch_gap_us")
     head_p50, head_p90, head_n = _parse_nonneg_quantiles(payload, "host_head_us")
     coverage_map = optional_mapping(payload.get("step_coverage"), "step_coverage")
@@ -513,6 +536,7 @@ def load_measurements(target: object, *, chip_name: str = "tpu7x") -> Measuremen
         source_kind=src_kind,
         source_image=src_image,
         source_scope=src_scope,
+        source_chip=src_chip,
         launch_gap_p50_us=lg_p50,
         launch_gap_p90_us=lg_p90,
         launch_gap_n=lg_n,
