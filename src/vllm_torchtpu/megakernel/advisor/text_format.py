@@ -40,9 +40,13 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "derated_gain_pct",
     "format_advisor_summary",
     "format_layer_group_search",
     "format_regime_table",
+    "format_ring_slots",
+    "gain_basis_label",
+    "recommended_scope_dict",
     "vector_register_load_cap_line",
 ]
 
@@ -65,11 +69,45 @@ def _mapping_float(
     return default if num is None else num
 
 
+def format_ring_slots(dense_slots: int, expert_slots: int) -> str:
+    """Format `(dense_slots,expert_slots)` pair, or `"-"` when unbuffered."""
+    return f"({dense_slots},{expert_slots})" if dense_slots > 0 else "-"
+
+
+def gain_basis_label(gain_basis: str) -> str:
+    """Return human-readable label for a gain-basis enum string."""
+    return (
+        "calibrated whole-server E2E"
+        if gain_basis == GAIN_BASIS_CALIBRATED_E2E
+        else "fused-scope device estimate"
+    )
+
+
+def recommended_scope_dict(regime_entry: RegimeEntry) -> Mapping[str, object]:
+    """Return serialized scope dict matching `regime_entry.recommended_scope`."""
+    return _scope_dict_by_name(regime_entry, regime_entry.recommended_scope)
+
+
+def derated_gain_pct(regime_entry: RegimeEntry) -> float:
+    """Return the recommended scope's derated step gain against `per_op`, in percent."""
+    recommended_us = _mapping_float(
+        recommended_scope_dict(regime_entry),
+        "step_achievable_us",
+        regime_entry.step_achievable_us,
+    )
+    per_op_us = _mapping_float(
+        _scope_dict_by_name(regime_entry, "per_op"),
+        "step_achievable_us",
+        recommended_us,
+    )
+    return 100.0 * (per_op_us - recommended_us) / per_op_us if per_op_us > 0.0 else 0.0
+
+
 def _format_ring_pair(scope_dict: Mapping[str, object]) -> str:
     """Format `(dense_slots, expert_slots)` ring depths when present."""
     dense = int(_mapping_float(scope_dict, "selected_dense_slots"))
     expert = int(_mapping_float(scope_dict, "selected_expert_slots"))
-    return f"({dense},{expert})" if dense > 0 else "-"
+    return format_ring_slots(dense, expert)
 
 
 def _metric_float(
@@ -143,11 +181,7 @@ def _format_gain_summary_lines(report: AdvisorReport) -> list[str]:
             if calibrated
             else ""
         )
-        basis = (
-            "calibrated whole-server E2E"
-            if calibrated
-            else "fused-scope device estimate"
-        )
+        basis = gain_basis_label(report.gain_basis)
         lines.append(
             f"{prefix}Fusion gain (estimate): "
             f"{_mapping_float(physics_gain_metric, 'value'):+.2f} us "
@@ -352,11 +386,7 @@ def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
         "step_achievable_us",
         achievable_low_us,
     )
-    recommended_gain_pct = (
-        100.0 * (per_op_achievable_us - achievable_low_us) / per_op_achievable_us
-        if per_op_achievable_us > 0.0
-        else 0.0
-    )
+    recommended_gain_pct = derated_gain_pct(regime_entry)
     physics_gain_us = _metric_float(regime_entry.metrics, "compiler_proof_gain_us")
     dispatch_gain_us = _metric_float(regime_entry.metrics, "dispatch_bubble_gain_us")
     physics_gain_pct = _metric_float(regime_entry.metrics, "compiler_proof_gain_pct")
