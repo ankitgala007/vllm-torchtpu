@@ -10358,7 +10358,8 @@ def _assert_zero_scalar_profile(field_name: str, profile: models.ModelProfile) -
         "block_k",
         "text_weight_block_k",
     }:
-        assert profile.expert_weight_block_k == 0
+        expected_expert_block_k = 0 if field_name == "expert_weight_block_k" else None
+        assert profile.expert_weight_block_k == expected_expert_block_k
         assert profile.weight_block_k == 0
     elif field_name == "indexer_budget":
         assert profile.sparse_attn is None

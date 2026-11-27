@@ -51,6 +51,8 @@ from .constants import (
     MIN_INTERVAL,
     MULTIMODAL_KEYS,
     MXFP4_BLOCK_K,
+    MXFP8_BLOCK_K,
+    NVFP4_BLOCK_K,
     PRESETS_DIR,
     STRUCTURAL_LAYER_TAGS,
     SUBLAYER_BOUNDARIES_PER_LAYER,
@@ -101,6 +103,7 @@ SUB_BYTE_QUANT_GROUP_METHOD = "compressed-tensors"
 SUPPORTED_QUANT_SCHEMES: frozenset[tuple[str, str | None]] = frozenset(
     {
         ("fp8", None),
+        ("mxfp8", None),
         (SUB_BYTE_QUANT_GROUP_METHOD, "mxfp4-pack-quantized"),
     }
 )
@@ -140,7 +143,6 @@ PRESET_OPTIONAL_INT_DEFAULTS: Mapping[str, int] = {
     "num_indexer_layers": 0,
     "routed_expert_hidden_size": 0,
     "weight_block_k": 0,
-    "expert_weight_block_k": 0,
     "o_lora_rank": 0,
     "o_groups": 1,
     "ced_boundary": 0,
@@ -178,7 +180,6 @@ class _ProfileIntFields(TypedDict):
     num_indexer_layers: int
     routed_expert_hidden_size: int
     weight_block_k: int
-    expert_weight_block_k: int
     o_lora_rank: int
     o_groups: int
     ced_boundary: int
@@ -205,7 +206,7 @@ class _QuantFields:
     raw_expert_dtype: str
     raw_activation_dtype: str
     weight_block_k: int
-    expert_weight_block_k: int
+    expert_weight_block_k: int | None
     has_quant_config: bool
     has_explicit_torch_dtype: bool
     dense_unquantized: bool
@@ -250,7 +251,7 @@ class ModelProfile:
     expert_dtype: str = ""
     act_dtype: str = ""
     weight_block_k: int = 0
-    expert_weight_block_k: int = 0
+    expert_weight_block_k: int | None = None
     kv_dtype: str = "fp8"
     state_dtype: str = "bf16"
     model_type: str = ""
@@ -516,10 +517,15 @@ def _validate_profile_scalars(profile: ModelProfile) -> None:
             f"Model {profile.name!r} o_lora_rank must be >= 0, "
             f"got {profile.o_lora_rank}"
         )
-    if profile.expert_weight_block_k < 0:
+    if profile.weight_block_k < 0:
         _cfg_err(
-            f"Model {profile.name!r} expert_weight_block_k must be >= 0, "
-            f"got {profile.expert_weight_block_k}"
+            f"Model {profile.name!r} weight_block_k ({profile.weight_block_k}) "
+            "must be >= 0"
+        )
+    if profile.expert_weight_block_k is not None and profile.expert_weight_block_k < 0:
+        _cfg_err(
+            f"Model {profile.name!r} expert_weight_block_k "
+            f"({profile.expert_weight_block_k}) must be >= 0"
         )
 
 
@@ -742,9 +748,9 @@ def _quant_skips_attention(
 ) -> bool:
     """Return whether quantization skips query projections on full-attention layers."""
     patterns = [
-        str(e)
-        for k in ("ignore", "modules_to_not_convert")
-        for e in (as_sequence(quant_map.get(k)) or ())
+        str(entry)
+        for key in ("ignore", "modules_to_not_convert", "ignored_layers")
+        for entry in (as_sequence(quant_map.get(key)) or ())
     ]
     if not patterns or full_attn_layers <= 0:
         return False
@@ -834,6 +840,7 @@ def _resolve_weight_block_k(
         block_k = _hf_int_scalar(text_config, "weight_block_k", default=0, lo=0)
     if (
         not block_k
+        and quant_method != "mxfp8"
         and block_size_seq
         and (last := as_scalar_number(block_size_seq[-1]))
         and int(last) > 0
@@ -847,6 +854,134 @@ def _resolve_weight_block_k(
     ):
         block_k = group_size
     return block_k
+
+
+def _validate_mxfp8_block_size(quant_map: Mapping[str, object]) -> None:
+    """Validate `weight_block_size`/`block_size` when provided on `mxfp8` configs."""
+    if "weight_block_size" not in quant_map and "block_size" not in quant_map:
+        return
+    raw_block_size = (
+        quant_map.get("weight_block_size")
+        if "weight_block_size" in quant_map
+        else quant_map.get("block_size")
+    )
+    block_size_seq = as_sequence(raw_block_size)
+    parsed_block_size = (
+        tuple(as_scalar_number(entry) for entry in block_size_seq)
+        if block_size_seq is not None
+        else None
+    )
+    if parsed_block_size != (1.0, float(MXFP8_BLOCK_K)):
+        _arch_err(
+            f"mxfp8 requires weight_block_size=[1, {MXFP8_BLOCK_K}], "
+            f"got {raw_block_size!r}"
+        )
+
+
+def _validate_mxfp8_moe_metadata(
+    quant_map: Mapping[str, object],
+    moe_quant_algo: str,
+    raw_expert_dtype: str,
+) -> None:
+    """Validate `moe_quant_algo` and `moe_quant_format` consistency on `mxfp8`."""
+    if "moe_quant_algo" in quant_map and moe_quant_algo != "nvfp4":
+        _arch_err(
+            f"Unsupported mxfp8 moe_quant_algo={quant_map.get('moe_quant_algo')!r}; "
+            "expected 'nvfp4'"
+        )
+    if "moe_quant_format" not in quant_map:
+        return
+    raw_moe_format = quant_map.get("moe_quant_format")
+    if (
+        not isinstance(raw_moe_format, str)
+        or raw_moe_format.strip().lower() != "nvfp4-pack-quantized"
+    ):
+        _arch_err(
+            f"Unsupported mxfp8 moe_quant_format={raw_moe_format!r}; "
+            "expected 'nvfp4-pack-quantized'"
+        )
+    if raw_expert_dtype != "nvfp4":
+        _arch_err(
+            "mxfp8 moe_quant_format='nvfp4-pack-quantized' requires nvfp4 experts, "
+            f"got expert_dtype={raw_expert_dtype or '<none>'!r}"
+        )
+
+
+def _validate_and_resolve_mxfp8_quant(
+    quant_map: Mapping[str, object],
+    moe_quant_algo: str,
+    raw_expert_dtype: str,
+    expert_weight_block_k: int | None,
+) -> int | None:
+    """Validate `mxfp8` block and MoE metadata and return expert weight block-k."""
+    _validate_mxfp8_block_size(quant_map)
+    _validate_mxfp8_moe_metadata(quant_map, moe_quant_algo, raw_expert_dtype)
+    moe_group_size = 0
+    if "group_size" in quant_map:
+        if raw_expert_dtype != "nvfp4":
+            _arch_err(
+                "mxfp8 group_size is only valid for nvfp4 experts, got "
+                f"expert_dtype={raw_expert_dtype or '<none>'!r}"
+            )
+        moe_group_size = _hf_int_scalar(quant_map, "group_size", default=0, lo=1)
+        if moe_group_size != NVFP4_BLOCK_K:
+            _arch_err(
+                f"mxfp8 with NVFP4 experts requires group_size={NVFP4_BLOCK_K}, "
+                f"got {quant_map.get('group_size')!r}"
+            )
+    if raw_expert_dtype != "nvfp4":
+        return expert_weight_block_k
+    if expert_weight_block_k is None:
+        if moe_group_size <= 0:
+            _arch_err("mxfp8 with NVFP4 experts requires positive group_size")
+        expert_weight_block_k = moe_group_size
+    if expert_weight_block_k != NVFP4_BLOCK_K:
+        _arch_err(
+            "mxfp8 with NVFP4 experts requires "
+            f"expert_weight_block_k={NVFP4_BLOCK_K}, got {expert_weight_block_k}"
+        )
+    return expert_weight_block_k
+
+
+def _parse_moe_quant_algo(
+    quant_map: Mapping[str, object], q_method: str, raw_expert_dtype: str
+) -> str:
+    """Validate and normalize `moe_quant_algo`/`moe_quant_format` against `q_method`."""
+    raw_moe_quant_algo = quant_map.get("moe_quant_algo")
+    if raw_moe_quant_algo is not None and not isinstance(raw_moe_quant_algo, str):
+        _arch_err(
+            f"moe_quant_algo must be a string, got {type(raw_moe_quant_algo).__name__}"
+        )
+    moe_quant_algo = (raw_moe_quant_algo or "").strip().lower()
+    if q_method != "mxfp8" and "moe_quant_algo" in quant_map:
+        _arch_err(
+            f"moe_quant_algo={raw_moe_quant_algo!r} is only valid with "
+            f"quant_method='mxfp8', got {q_method or '<none>'!r}"
+        )
+    if q_method != "mxfp8" and "moe_quant_format" in quant_map:
+        _arch_err(
+            "moe_quant_format is only valid with quant_method='mxfp8', "
+            f"got {q_method or '<none>'!r}"
+        )
+    if raw_expert_dtype and moe_quant_algo and raw_expert_dtype != moe_quant_algo:
+        _arch_err(
+            f"Conflicting expert_dtype={raw_expert_dtype!r} and "
+            f"moe_quant_algo={moe_quant_algo!r}"
+        )
+    return moe_quant_algo
+
+
+def _parse_expert_weight_block_k(
+    quant_map: Mapping[str, object], text_config: Mapping[str, object]
+) -> int | None:
+    """Parse optional non-negative `expert_weight_block_k` from HF configs."""
+    for mapping in (quant_map, text_config):
+        if "expert_weight_block_k" not in mapping:
+            continue
+        if mapping["expert_weight_block_k"] is None:
+            _arch_err("expert_weight_block_k must be >= 0, got None")
+        return _hf_int_scalar(mapping, "expert_weight_block_k", default=0, lo=0)
+    return None
 
 
 def _extract_quant_fields(
@@ -868,24 +1003,29 @@ def _extract_quant_fields(
     raw_expert_dtype = _first_str(
         (quant_map, text_config, raw_config), ("expert_dtype",)
     ).lower()
+    moe_quant_algo = _parse_moe_quant_algo(quant_map, q_method, raw_expert_dtype)
+    if not raw_expert_dtype and moe_quant_algo == "nvfp4":
+        raw_expert_dtype = "nvfp4"
     block_k = _resolve_weight_block_k(
         quant_map, text_config, q_method, (bits, group_size)
     )
-    if quant_map.get("expert_weight_block_k") is not None:
-        expert_weight_block_k = _hf_int_scalar(
-            quant_map, "expert_weight_block_k", default=0, lo=0
-        )
-    else:
-        expert_weight_block_k = _hf_int_scalar(
-            text_config, "expert_weight_block_k", default=0, lo=0
-        )
+    expert_weight_block_k = _parse_expert_weight_block_k(quant_map, text_config)
     scale_format = str(quant_map.get("scale_fmt") or "").strip().lower()
+    effective_fp4_block_k = (
+        expert_weight_block_k if expert_weight_block_k is not None else block_k
+    )
     if (
         raw_expert_dtype == "fp4"
         and scale_format == "ue8m0"
-        and (expert_weight_block_k or block_k) == MXFP4_BLOCK_K
+        and effective_fp4_block_k == MXFP4_BLOCK_K
     ):
         raw_expert_dtype = "mxfp4"
+    if q_method == "mxfp8":
+        # MXFP8 dense linears fold [1, 32] block scales into output channels at load,
+        # while NVFP4 routed experts preserve explicit expert_weight_block_k.
+        expert_weight_block_k = _validate_and_resolve_mxfp8_quant(
+            quant_map, moe_quant_algo, raw_expert_dtype, expert_weight_block_k
+        )
     return _QuantFields(
         torch_dtype=torch_dtype,
         quant_method=q_method,
@@ -911,7 +1051,7 @@ def _infer_quant_dtypes_with_source(quant: _QuantFields) -> tuple[str, str, str]
         if any(token in normalized_torch for token in ("fp32", "float32"))
         else "bf16"
     )
-    if quant.quant_method == "fp8":
+    if quant.quant_method in ("fp8", "mxfp8"):
         inferred = "fp8"
     elif quant.quant_method == SUB_BYTE_QUANT_GROUP_METHOD:
         inferred = "mxfp4"
@@ -1291,13 +1431,18 @@ def _parse_hf_msa(
 ) -> tuple[SparseAttnSpec, DcpSpan, int]:
     """Parse Multi-Scale Sparse Attention (MSA) from HF `sparse_attention_config`."""
     block_size = _msa_nonneg_int(sparse_map, "sparse_block_size", 128)
-    local_blocks = _msa_nonneg_int(sparse_map, "sparse_local_block", 1)
-    topk_blocks = _msa_nonneg_int(sparse_map, "sparse_topk_blocks", 16)
+    forced_blocks = _msa_nonneg_int(sparse_map, "sparse_init_block", 0) + (
+        _msa_nonneg_int(sparse_map, "sparse_local_block", 1)
+    )
+    topk_blocks = max(
+        forced_blocks,
+        _msa_nonneg_int(sparse_map, "sparse_topk_blocks", 16),
+    )
     index_heads = _msa_nonneg_int(sparse_map, "sparse_num_index_heads", 4)
     index_dim = _msa_nonneg_int(sparse_map, "sparse_index_dim", 128)
     spec = SparseAttnSpec(
         kind="msa",
-        window_tokens=local_blocks * block_size,
+        window_tokens=0,
         select_tokens=topk_blocks * block_size,
         index_heads=index_heads,
         index_dim=index_dim,
@@ -1661,10 +1806,25 @@ def parse_hf_config_profile(
     )
     w_dtype, exp_dtype, dtype_src = _infer_quant_dtypes_with_source(quant)
     output_gate_text = str(text_config.get("output_gate_type") or "").strip().lower()
-    has_attn_gate = bool(
-        text_config.get("attn_output_gate", False)
-        or text_config.get("mla_use_output_gate", False)
-    ) or output_gate_text not in ("", "none", "null", "false")
+    raw_attention_output_gate = text_config.get("attention_output_gate")
+    if raw_attention_output_gate is not None:
+        try:
+            has_attention_output_gate = scalar_bool(
+                raw_attention_output_gate, "text_config.attention_output_gate"
+            )
+        except errors.MegakernelConfigError as exc:
+            msg = str(exc)
+            raise UnsupportedArchitectureError(msg) from exc
+    else:
+        has_attention_output_gate = False
+    has_attn_gate = (
+        bool(
+            text_config.get("attn_output_gate", False)
+            or text_config.get("mla_use_output_gate", False)
+        )
+        or has_attention_output_gate
+        or output_gate_text not in ("", "none", "null", "false")
+    )
     resolved_expert_act_dtype = (
         "fp8"
         if (
@@ -1967,6 +2127,12 @@ def _preset_to_model_profile(slug: str, entry: Mapping[str, object]) -> ModelPro
         ints[key] = scalar_int(entry[key], f"{slug}.{key}")
     for key, default in PRESET_OPTIONAL_INT_DEFAULTS.items():
         ints[key] = scalar_int(entry.get(key, default), f"{slug}.{key}")
+    raw_expert_block_k = entry.get("expert_weight_block_k")
+    expert_weight_block_k = (
+        scalar_int(raw_expert_block_k, f"{slug}.expert_weight_block_k")
+        if raw_expert_block_k is not None
+        else None
+    )
     model_type = str(entry.get("model_type", ""))
     default_state_dtype = default_serving_state_dtype(model_type)
     dcp_span_value = (
@@ -1984,6 +2150,7 @@ def _preset_to_model_profile(slug: str, entry: Mapping[str, object]) -> ModelPro
         ModelProfile(
             name=slug,
             **cast("_ProfileIntFields", ints),
+            expert_weight_block_k=expert_weight_block_k,
             weight_dtype=str(entry.get("weight_dtype", "fp8")).lower(),
             expert_dtype=str(entry.get("expert_dtype", "")).lower(),
             act_dtype=str(entry.get("act_dtype", "")).lower(),
@@ -2068,6 +2235,21 @@ SUPPORTED_EXPERT_OVERRIDE_DTYPES: frozenset[str] = frozenset(
     SUPPORTED_WEIGHT_OVERRIDE_DTYPES
     | {preset.expert_dtype for preset in MODEL_PRESETS.values() if preset.expert_dtype}
 )
+CANONICAL_EXPERT_BLOCK_K_BY_DTYPE: Mapping[str, int] = {
+    "nvfp4": NVFP4_BLOCK_K,
+    "mxfp4": MXFP4_BLOCK_K,
+    "bf16": 0,
+    "fp8": 0,
+}
+if not SUPPORTED_EXPERT_OVERRIDE_DTYPES.issubset(CANONICAL_EXPERT_BLOCK_K_BY_DTYPE):
+    missing_override_dtypes = sorted(
+        SUPPORTED_EXPERT_OVERRIDE_DTYPES - set(CANONICAL_EXPERT_BLOCK_K_BY_DTYPE)
+    )
+    msg = (
+        "CANONICAL_EXPERT_BLOCK_K_BY_DTYPE missing supported expert override "
+        f"dtypes: {missing_override_dtypes}"
+    )
+    raise RuntimeError(msg)
 
 
 @dataclass(frozen=True)
@@ -2201,7 +2383,7 @@ def _identity_view(profile: ModelProfile) -> ModelProfile:
         kv_dtype="",
         state_dtype="",
         weight_block_k=0,
-        expert_weight_block_k=0,
+        expert_weight_block_k=None,
         dtype_source="",
         layer_families=(),
         model_type=profile.model_type.strip().lower().removesuffix("_text"),
@@ -2278,6 +2460,21 @@ def _apply_preset_dtype_overrides(
         if distinct_exp
         else (weight_override or model_profile.expert_dtype.lower()),
     )
+    expert_override = normalized_overrides.get("expert_dtype")
+    if (
+        expert_override is not None
+        or resolved_expert != model_profile.expert_dtype.lower()
+    ):
+        if resolved_expert not in CANONICAL_EXPERT_BLOCK_K_BY_DTYPE:
+            _arch_err(
+                f"Unsupported expert_dtype={resolved_expert!r}: missing canonical "
+                f"block_k entry (known: {sorted(CANONICAL_EXPERT_BLOCK_K_BY_DTYPE)})"
+            )
+        resolved_expert_block_k: int | None = CANONICAL_EXPERT_BLOCK_K_BY_DTYPE[
+            resolved_expert
+        ]
+    else:
+        resolved_expert_block_k = model_profile.expert_weight_block_k
     if "act_dtype" in normalized_overrides:
         resolved_act = normalized_overrides["act_dtype"]
     elif weight_override is not None:
@@ -2296,6 +2493,7 @@ def _apply_preset_dtype_overrides(
         model_profile,
         weight_dtype=resolved_weight,
         expert_dtype=resolved_expert,
+        expert_weight_block_k=resolved_expert_block_k,
         act_dtype=resolved_act,
         expert_act_dtype="" if clear_expert_act else model_profile.expert_act_dtype,
         kv_dtype=normalized_overrides.get("kv_dtype", model_profile.kv_dtype).lower(),

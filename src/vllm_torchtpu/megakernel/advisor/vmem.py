@@ -631,7 +631,7 @@ def _scalar_range_issues(
         profile.o_lora_rank,
         profile.qk_rope_head_dim,
         profile.qk_nope_head_dim,
-        profile.expert_weight_block_k,
+        0 if profile.expert_weight_block_k is None else profile.expert_weight_block_k,
         profile.ced_boundary,
         workload.max_rows_per_call,
         workload.latent_proj_tp,

@@ -91,23 +91,35 @@ def _out_of_scope_params(
         "qwen3_5_moe",
         "qwen4_exp",
         "deepseek_v41_vision",
+        "clip_vision_model",
     ):
         vision_hidden = int(vision_config["hidden_size"])
         vision_inter = int(vision_config["intermediate_size"])
         vision_depth = int(
             vision_config.get("depth") or vision_config.get("num_hidden_layers") or 0
         )
-        in_ch = int(vision_config.get("in_channels", 3))
-        is_deepseek_vision = (
-            str(vision_config.get("model_type", "")) == "deepseek_v41_vision"
+        in_ch = int(
+            vision_config.get("in_channels", vision_config.get("num_channels", 3))
+        )
+        vision_model_type = str(vision_config.get("model_type", ""))
+        is_deepseek_vision = vision_model_type == "deepseek_v41_vision"
+        is_clip_vision = vision_model_type == "clip_vision_model"
+        mlp_matrices = (
+            2 if str(vision_config.get("hidden_act", "")).lower() == "gelu" else 3
         )
         temporal_patch_size = int(
-            vision_config.get("temporal_patch_size", 1 if is_deepseek_vision else 2)
+            vision_config.get(
+                "temporal_patch_size",
+                1 if (is_deepseek_vision or is_clip_vision) else 2,
+            )
         )
         patch_size = int(vision_config.get("patch_size", 16))
         extra += (
             vision_depth
-            * (4 * vision_hidden * vision_hidden + 3 * vision_hidden * vision_inter)
+            * (
+                4 * vision_hidden * vision_hidden
+                + mlp_matrices * vision_hidden * vision_inter
+            )
             + vision_hidden * in_ch * temporal_patch_size * patch_size * patch_size
         )
         if is_deepseek_vision:
@@ -117,6 +129,37 @@ def _out_of_scope_params(
                 * downsample_ratio
                 * downsample_ratio
                 * profile.hidden_size
+            )
+        elif is_clip_vision:
+            # projection_dim and top-level projector_hidden_size both equal 6144
+            # on MiniMax-M3.1-Flash; projector modules sum:
+            # 1) visual_projection linear: vision_hidden * proj_dim
+            # 2) paired patch_merge MLP (spatial_merge_size^2 * temporal_patch_size
+            #    * vision_hidden merged tokens -> proj_dim gate/up):
+            #    2 * merge_in * proj_dim
+            # 3) two-stage multimodal adapter into text hidden_size:
+            #    2 * proj_dim * hidden_size
+            proj_dim = int(
+                vision_config.get("projection_dim")
+                or cfg.get("projector_hidden_size")
+                or profile.hidden_size
+            )
+            compression_cfg = vision_config.get("img_token_compression_config")
+            spatial_merge = (
+                int(compression_cfg.get("spatial_merge_size", 1))
+                if isinstance(compression_cfg, dict)
+                else 1
+            )
+            temporal_merge = (
+                int(compression_cfg.get("temporal_patch_size", 1))
+                if isinstance(compression_cfg, dict)
+                else 1
+            )
+            merge_in = vision_hidden * spatial_merge * spatial_merge * temporal_merge
+            extra += (
+                vision_hidden * proj_dim
+                + 2 * merge_in * proj_dim
+                + 2 * proj_dim * profile.hidden_size
             )
         else:
             spatial_merge_size = int(vision_config.get("spatial_merge_size", 2))
@@ -156,23 +199,71 @@ def _out_of_scope_params(
     return extra
 
 
+def _expected_minimax_vision_and_projector_params(
+    profile: advisor.ModelProfile, raw_config: dict[str, object]
+) -> int:
+    """Derive MiniMax CLIP vision tower plus patch-merge projector parameters."""
+    cfg = raw_config["config"]
+    assert isinstance(cfg, dict)
+    vision_cfg = cfg["vision_config"]
+    assert isinstance(vision_cfg, dict)
+    vision_hidden = int(vision_cfg["hidden_size"])
+    vision_inter = int(vision_cfg["intermediate_size"])
+    vision_layers = int(vision_cfg["num_hidden_layers"])
+    patch_size = int(vision_cfg["patch_size"])
+    in_channels = int(vision_cfg["num_channels"])
+    vision_backbone = (
+        vision_layers
+        * (4 * vision_hidden * vision_hidden + 2 * vision_hidden * vision_inter)
+        + vision_hidden * in_channels * patch_size * patch_size
+    )
+    proj_dim = int(vision_cfg["projection_dim"])
+    assert proj_dim == int(cfg["projector_hidden_size"])
+    compression_cfg = vision_cfg["img_token_compression_config"]
+    assert isinstance(compression_cfg, dict)
+    merge_in = (
+        vision_hidden
+        * int(compression_cfg["spatial_merge_size"]) ** 2
+        * int(compression_cfg["temporal_patch_size"])
+    )
+    projector_params = (
+        vision_hidden * proj_dim
+        + 2 * merge_in * proj_dim
+        + 2 * proj_dim * profile.hidden_size
+    )
+    return vision_backbone + projector_params
+
+
 def test_hub_safetensors_param_closure_oracle() -> None:
     """Verify decoder params plus out-of-scope heads close Hub totals within 0.1%."""
     hub_data = json.loads(
         (ADVISOR_DATA_DIR / "hub_param_totals.json").read_text(encoding="utf-8")
     )
     max_rel_err = 0.001
+    max_minimax_rel_err = 1e-4
     for slug in sorted(advisor.MODEL_PRESETS):
         profile = advisor.resolve_model_profile(slug)
         raw_config = load_hf_snapshot(slug)
         decoder_params = roofline.compute_decoder_param_count(profile)
-        predicted_total = decoder_params + _out_of_scope_params(profile, raw_config)
+        out_of_scope = _out_of_scope_params(profile, raw_config)
+        predicted_total = decoder_params + out_of_scope
         safetensors_total = int(hub_data["models"][slug]["safetensors_total"])
         rel_err = abs(predicted_total - safetensors_total) / safetensors_total
         assert rel_err < max_rel_err, (
             f"{slug}: decoder={decoder_params}, total={predicted_total}, "
             f"hub={safetensors_total}, rel_err={rel_err:.6f}"
         )
+        if slug == "minimax-m3.1-flash":
+            cfg_obj = raw_config["config"]
+            assert isinstance(cfg_obj, dict)
+            text_obj = cfg_obj["text_config"]
+            assert isinstance(text_obj, dict)
+            embed_lm_head_params = 2 * int(text_obj["vocab_size"]) * profile.hidden_size
+            actual_vision_and_projector = out_of_scope - embed_lm_head_params
+            assert actual_vision_and_projector == (
+                _expected_minimax_vision_and_projector_params(profile, raw_config)
+            )
+            assert rel_err < max_minimax_rel_err
 
 
 def _single_layer_profile(

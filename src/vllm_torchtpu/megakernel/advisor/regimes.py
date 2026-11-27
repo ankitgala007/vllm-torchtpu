@@ -1150,6 +1150,12 @@ def _build_model_sources(profile: ModelProfile) -> dict[str, str]:
     block_clause = (
         f", block_k={profile.weight_block_k}" if profile.weight_block_k > 0 else ""
     )
+    expert_block_clause = (
+        f", expert_block_k={profile.expert_weight_block_k}"
+        if profile.expert_weight_block_k is not None
+        and profile.expert_weight_block_k > 0
+        else ""
+    )
     source_tag = (
         f"[source: {dtype_source} - WARNING: no quantization_config block; "
         "using default dtype]"
@@ -1158,8 +1164,8 @@ def _build_model_sources(profile: ModelProfile) -> dict[str, str]:
     )
     dtype_summary = (
         f"weight={profile.weight_dtype}, expert={profile.expert_dtype}"
-        f"{act_clause}, kv={profile.kv_dtype}{state_clause}{block_clause} "
-        f"{source_tag}"
+        f"{act_clause}, kv={profile.kv_dtype}{state_clause}"
+        f"{block_clause}{expert_block_clause} {source_tag}"
     )
     sources = {
         "config": base_source,

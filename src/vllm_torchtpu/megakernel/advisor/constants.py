@@ -496,7 +496,11 @@ SINKHORN_VECTOR_OPS_PER_ENTRY_ITERATION: int = 6
 # Pre-layer and post-layer dynamic scalar projection terms per stream alongside the
 # M*M stream mixer (models/vllm/deepseek_v4/model.py: mix_hc = (2 + M) * M).
 MHC_DYNAMIC_PROJ_TERMS: int = 2
+# NVFP4 expert checkpoint scale group width (quantization_config.group_size).
+NVFP4_BLOCK_K: int = 16
 # OCP MXFP4 checkpoint scale group width (layers/core/quantization.py:MXFP4_BLOCK_SIZE).
 MXFP4_BLOCK_K: int = 32
+# OCP MXFP8 scale block width across K elements (weight_block_size=[1, 32]).
+MXFP8_BLOCK_K: int = 32
 # INT8 quantization block size per 1-byte scale in Engram host tables (+1/32 B/elem).
 ENGRAM_SCALE_BLOCK_SIZE: int = 32

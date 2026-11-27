@@ -2816,7 +2816,9 @@ class _ScopePricer:
         )
         expert_bytes = DTYPE_BYTES[expert_dt]
         effective_moe_block_k = (
-            self.profile.expert_weight_block_k or self.profile.weight_block_k
+            self.profile.expert_weight_block_k
+            if self.profile.expert_weight_block_k is not None
+            else self.profile.weight_block_k
         )
         if (
             0 < effective_moe_block_k < SUBCHANNEL_BLOCK_K_THRESHOLD
