@@ -47,9 +47,8 @@ from .specs import (
     AdvisorSweepReport,
     BucketScheduleEntry,
     BucketScheduleReport,
-    MoEMode,
-    WorkloadSpec,
     as_scalar_number,
+    workload_spec_from_serialized,
 )
 from .text_format import (
     derated_gain_pct,
@@ -86,12 +85,6 @@ SVG_PAD_PX = 16.0
 SVG_GAP_PX = 16.0
 SVG_TITLE_FONT_PX = 15
 SVG_BADGE_FONT_PX = 11
-MOE_MODE_MAP: dict[object, MoEMode] = {
-    "masked_on_chip": "masked_on_chip",
-    "grouped_on_chip": "grouped_on_chip",
-    "grouped_in_hbm": "grouped_in_hbm",
-    "dense_mlp": "dense_mlp",
-}
 MEGA_ONLY_FLAGS: frozenset[str] = frozenset(
     {"multi_call_unmodeled", "microbatch_rerun", "above_default_buckets"}
 )
@@ -101,8 +94,8 @@ SCOPE_LABELS_HTML: Mapping[str, str] = {
     "single_layer": "PER-LAYER FUSED KERNEL",
     "per_op": "SEPARATE OPS",
 }
+MULTI_LAYER_CEILING_COLOR = "#009E73"
 DOT_PLOT_MARKS: tuple[tuple[str, str], ...] = (
-    ("whole_step VMEM ceiling", "#009E73"),
     ("single_layer VMEM ceiling", "#E69F00"),
     ("compute-bound point", "#38BDF8"),
 )
@@ -387,12 +380,12 @@ def _vmem_tick_series(
             sweep.regimes[0].workload if sweep.regimes else {},
         ),
     )
+    ref_spec = workload_spec_from_serialized(ref_workload)
     recommended_layout = sweep.parallelism
-    raw_budget = as_scalar_number(ref_workload.get("vmem_budget_mib"))
     usable_mib = chip_spec.vmem_usable_bytes / BYTES_PER_MIB
     vmem_budget = (
-        raw_budget
-        if raw_budget is not None
+        ref_spec.vmem_budget_mib
+        if ref_spec.vmem_budget_mib is not None
         else (
             sweep.vmem_budget_mib
             if abs(usable_mib - sweep.vmem_budget_mib) > HEADROOM_EPS_MIB
@@ -401,33 +394,28 @@ def _vmem_tick_series(
         )
     )
     fit_headroom = (
-        bool(ref_workload["vmem_fit_headroom"])
+        ref_spec.vmem_fit_headroom
         if "vmem_fit_headroom" in ref_workload
         else abs(usable_mib - sweep.vmem_budget_mib) > HEADROOM_EPS_MIB
     )
-    kv_split = _scalar_int(ref_workload.get("kv_split"), max(1, recommended_layout.dcp))
-    moe_mode = MOE_MODE_MAP.get(ref_workload.get("moe_mode"), "masked_on_chip")
+    kv_split = (
+        ref_spec.kv_split
+        if "kv_split" in ref_workload
+        else max(1, recommended_layout.dcp)
+    )
     bars: list[_VmemTickBar] = []
     for token_count in VMEM_TOKEN_TICKS:
-        tick_workload = WorkloadSpec(
+        tick_workload = replace(
+            ref_spec,
             phase="decode",
             batch=token_count * recommended_layout.dp,
-            tp=recommended_layout.tp,
-            ep=recommended_layout.ep,
-            dp=recommended_layout.dp,
-            pp=recommended_layout.pp,
-            dcp=recommended_layout.dcp,
-            pcp=recommended_layout.pcp,
             kv_split=kv_split,
-            layer_groups=recommended_layout.layer_groups,
-            moe_mode=moe_mode,
-            vmem_alias=bool(ref_workload.get("vmem_alias", True)),
             vmem_fit_headroom=fit_headroom,
             vmem_budget_mib=vmem_budget,
             dma_buffers=sweep.dma_buffers,
             max_rows_per_call=0,
             batch_explicit=True,
-        )
+        ).with_layout(recommended_layout)
         estimates = evaluate_scopes(profile, tick_workload, chip_spec)
         ref = next(
             (
@@ -610,17 +598,44 @@ def _render_vmem_svg(
     return canvas.render()
 
 
-def _row_limits(regime_entry: RegimeEntry) -> tuple[int, int, int]:
-    """Return `(whole_step_max_tokens, single_layer_max_tokens, ridge_tokens)`."""
+def _row_limits(regime_entry: RegimeEntry) -> tuple[str, int, int, int]:
+    """Return `(multi_scope, multi_max_tokens, single_max_tokens, ridge_tokens)`."""
     ceils = {
         str(scope_dict["scope"]): _scalar_int(scope_dict.get("max_vmem_tokens"))
         for scope_dict in regime_entry.scopes
         if scope_dict.get("feasible")
     }
+    if ceils.get("whole_step", 0) > 0:
+        multi_scope, multi_tokens = "whole_step", ceils["whole_step"]
+    elif ceils.get("layer_group", 0) > 0:
+        multi_scope, multi_tokens = "layer_group", ceils["layer_group"]
+    else:
+        multi_scope, multi_tokens = "", 0
     return (
-        ceils.get("whole_step", 0),
+        multi_scope,
+        multi_tokens,
         ceils.get("single_layer", 0),
         round(_require_metric_float(regime_entry.metrics, "compute_bound_at")),
+    )
+
+
+def _dot_plot_legend_marks(
+    row_limits: Sequence[tuple[str, int, int, int]],
+) -> tuple[tuple[str, str], ...]:
+    """Build Chart 2 legend marks from multi-layer scopes plotted across rows."""
+    plotted_scopes = [
+        scope
+        for scope in ("whole_step", "layer_group")
+        if any(
+            row_scope == scope and multi_tokens > 0
+            for row_scope, multi_tokens, _, _ in row_limits
+        )
+    ]
+    if not plotted_scopes:
+        return DOT_PLOT_MARKS
+    return (
+        (f"{' / '.join(plotted_scopes)} VMEM ceiling", MULTI_LAYER_CEILING_COLOR),
+        *DOT_PLOT_MARKS,
     )
 
 
@@ -655,12 +670,18 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
         [
             MIN_PLOT_TOKENS,
             *(entry.active_tokens for entry in regimes),
-            *(tok for lims in row_limits for tok in lims if tok > 0),
+            *(
+                tok
+                for _, multi_tokens, single_tokens, ridge_tokens in row_limits
+                for tok in (multi_tokens, single_tokens, ridge_tokens)
+                if tok > 0
+            ),
         ]
     )
     ticks = tuple(tick for tick in SVG_TICKS if tick <= hi_tokens)
     log_hi = math.log2(max(hi_tokens, ticks[-1]))
-    mark_labels = [f"{name} (this row's layout)" for name, _ in DOT_PLOT_MARKS]
+    dot_plot_marks = _dot_plot_legend_marks(row_limits)
+    mark_labels = [f"{name} (this row's layout)" for name, _ in dot_plot_marks]
     title = "Where each workload lands: tokens per core vs on-chip limits"
     width_px = max(
         x_end + SVG_GAP_PX + right_w + SVG_PAD_PX,
@@ -676,7 +697,7 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
             for scope_name in SCOPE_MARKS
         ),
     )
-    top_y = top_base + mark_step * len(DOT_PLOT_MARKS) + 8.0
+    top_y = top_base + mark_step * len(dot_plot_marks) + 8.0
     bottom_y = top_y + row_h * len(regimes)
     legend_y = bottom_y + 60.0
     canvas = _SvgCanvas(width_px, legend_y + 22.0 * len(SCOPE_MARKS) + 12.0)
@@ -687,7 +708,7 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
         extra='font-weight="700"',
     )
     for idx, ((_, mark_color), mark_label) in enumerate(
-        zip(DOT_PLOT_MARKS, mark_labels, strict=True)
+        zip(dot_plot_marks, mark_labels, strict=True)
     ):
         label_y = top_base + mark_step * (idx + 1)
         canvas.line(
@@ -701,11 +722,15 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
         f'fill="none" stroke="{CHART_GRID}" stroke-width="1.5" stroke-dasharray="2,4"'
     )
     muted_attr = f'fill="{MUTED}"'
-    for idx, (entry, limits) in enumerate(zip(regimes, row_limits, strict=True)):
+    for idx, (entry, row_limit) in enumerate(zip(regimes, row_limits, strict=True)):
         center_y = top_y + row_h * idx + row_h / 2.0
-        for (mark_name, mark_color), limit_tokens in zip(
-            DOT_PLOT_MARKS, limits, strict=True
-        ):
+        multi_scope, multi_tokens, single_tokens, ridge_tokens = row_limit
+        row_marks = (
+            (f"{multi_scope} VMEM ceiling", MULTI_LAYER_CEILING_COLOR, multi_tokens),
+            (DOT_PLOT_MARKS[0][0], DOT_PLOT_MARKS[0][1], single_tokens),
+            (DOT_PLOT_MARKS[1][0], DOT_PLOT_MARKS[1][1], ridge_tokens),
+        )
+        for mark_name, mark_color, limit_tokens in row_marks:
             if limit_tokens > 0:
                 mark_x = _tokens_to_x(limit_tokens, x_start, plot_w, log_hi)
                 canvas.line(

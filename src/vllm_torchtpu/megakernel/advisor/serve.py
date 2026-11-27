@@ -24,7 +24,7 @@ import tempfile
 import threading
 import webbrowser
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,7 +54,7 @@ from .workbench import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from .specs import AdvisorSweepReport
+    from .specs import AdvisorSweepReport, ParallelismRecommendation
 
 __all__ = [
     "DEFAULT_SERVE_HOST",
@@ -90,6 +90,7 @@ class WorkbenchServerOptions:
     port: int = DEFAULT_SERVE_PORT
     measurements: str | Path | MeasurementsData | None = None
     open_browser: bool = False
+    base_workload: WorkloadSpec | None = None
 
 
 def validate_loopback_host(host: str) -> str:
@@ -99,11 +100,6 @@ def validate_loopback_host(host: str) -> str:
         msg = f"--host must be loopback ({sorted(LOOPBACK_HOSTS)}), got {host!r}"
         raise errors.MegakernelConfigError(msg)
     return cleaned
-
-
-def _workload_from_json(payload: Mapping[str, object]) -> WorkloadSpec:
-    """Construct validated `WorkloadSpec` (with `EfficiencySpec`) from JSON."""
-    return workload_spec_from_mapping(payload)
 
 
 def _validate_upload_filename(raw_name: object) -> str:
@@ -138,14 +134,21 @@ class _WorkbenchServerState:
         chip_spec: ChipSpec,
         *,
         measurements: MeasurementsData | None = None,
+        base_workload: WorkloadSpec | None = None,
     ) -> None:
         """Initialize server state with model, chip, and optional calibration."""
         self.profile = profile
         self.chip_spec = chip_spec
         self._lock = threading.Lock()
         self.measurements = measurements
+        self.base_workload = base_workload
         self.sweep = advise_regimes(
-            profile, chip_spec, options=RegimeSweepOptions(measurements=measurements)
+            profile,
+            chip_spec,
+            options=RegimeSweepOptions(
+                measurements=measurements,
+                base_workload=base_workload,
+            ),
         )
 
     def snapshot(self) -> tuple[MeasurementsData | None, AdvisorSweepReport]:
@@ -158,7 +161,10 @@ class _WorkbenchServerState:
         updated_sweep = advise_regimes(
             self.profile,
             self.chip_spec,
-            options=RegimeSweepOptions(measurements=measurements),
+            options=RegimeSweepOptions(
+                measurements=measurements,
+                base_workload=self.base_workload,
+            ),
         )
         with self._lock:
             self.measurements = measurements
@@ -203,13 +209,69 @@ def _calibrate_uploaded_bytes(
         return dict(payload)
 
 
+def _merge_server_table_overrides(
+    base_workload: WorkloadSpec | None,
+    request_overrides: tuple[tuple[str, bool], ...] | None,
+) -> tuple[tuple[str, bool], ...] | None:
+    """Layer CLI host-table overrides beneath explicit JSON overrides."""
+    base_overrides = (
+        None if base_workload is None else base_workload.host_table_hbm_overrides
+    )
+    if request_overrides is None:
+        return base_overrides
+    if not request_overrides or not base_overrides:
+        return request_overrides
+    merged = dict(base_overrides)
+    merged.update(request_overrides)
+    return tuple(merged.items())
+
+
+def _workload_with_server_defaults(
+    body: Mapping[str, object],
+    base_workload: WorkloadSpec | None,
+    layout: ParallelismRecommendation,
+) -> WorkloadSpec:
+    """Inherit sweep layout defaults and CLI overrides before JSON overrides."""
+    parsed = workload_spec_from_mapping(body)
+    base_execution = None if base_workload is None else base_workload.execution
+    kv_page_size = (
+        parsed.kv_page_size
+        if body.get("kv_page_size") is not None or base_workload is None
+        else base_workload.kv_page_size
+    )
+    return replace(
+        parsed,
+        layout_execution=layout.execution,
+        layout_host_table_hbm_overrides=layout.host_table_hbm_overrides,
+        execution=parsed.execution if parsed.execution is not None else base_execution,
+        host_table_hbm_overrides=_merge_server_table_overrides(
+            base_workload, parsed.host_table_hbm_overrides
+        ),
+        kv_page_size=kv_page_size,
+    )
+
+
+def _default_layout_for_phase(
+    active_sweep: AdvisorSweepReport, body: Mapping[str, object]
+) -> ParallelismRecommendation:
+    """Return the sweep default layout matching the requested serving phase."""
+    raw_phase = body.get("phase")
+    normalized_phase = raw_phase.strip().lower() if type(raw_phase) is str else None
+    if normalized_phase == "prefill" and active_sweep.prefill_parallelism is not None:
+        return active_sweep.prefill_parallelism
+    return active_sweep.parallelism
+
+
 def _dispatch_post_route(
     state: _WorkbenchServerState, route: str, body: Mapping[str, object]
 ) -> tuple[HTTPStatus, dict[str, object]]:
     """Route a decoded JSON POST payload to the matching Python advisor API."""
     if route == "/api/advise":
-        workload = _workload_from_json(body)
-        active_measurements, _ = state.snapshot()
+        active_measurements, active_sweep = state.snapshot()
+        default_layout = _default_layout_for_phase(active_sweep, body)
+        workload = _workload_with_server_defaults(
+            body, state.base_workload, default_layout
+        )
         return HTTPStatus.OK, evaluate_workbench_payload(
             state.profile,
             workload,
@@ -217,8 +279,11 @@ def _dispatch_post_route(
             measurements=active_measurements,
         )
     if route == "/api/phase_map":
-        workload = _workload_from_json(body)
         active_measurements, active_sweep = state.snapshot()
+        default_layout = _default_layout_for_phase(active_sweep, body)
+        workload = _workload_with_server_defaults(
+            body, state.base_workload, default_layout
+        )
         return HTTPStatus.OK, build_phase_map_payload(
             state.profile,
             state.chip_spec,
@@ -424,6 +489,7 @@ def create_workbench_server(
     host: str = DEFAULT_SERVE_HOST,
     port: int = DEFAULT_SERVE_PORT,
     measurements: str | Path | MeasurementsData | None = None,
+    base_workload: WorkloadSpec | None = None,
 ) -> ThreadingHTTPServer:
     """Create a loopback-bound `ThreadingHTTPServer` for the workbench."""
     safe_host = validate_loopback_host(host)
@@ -440,7 +506,12 @@ def create_workbench_server(
     server_cls = _select_server_class(safe_host)
     return server_cls(
         (safe_host, port),
-        _WorkbenchServerState(profile, chip_spec, measurements=loaded_measurements),
+        _WorkbenchServerState(
+            profile,
+            chip_spec,
+            measurements=loaded_measurements,
+            base_workload=base_workload,
+        ),
     )
 
 
@@ -458,6 +529,7 @@ def run_workbench_server(
         host=server_options.host,
         port=server_options.port,
         measurements=server_options.measurements,
+        base_workload=server_options.base_workload,
     )
     bound_host, bound_port = server.server_address[:2]
     url = _format_server_url(str(bound_host), bound_port)

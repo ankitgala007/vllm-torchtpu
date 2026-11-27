@@ -29,6 +29,7 @@ from .constants import (
     COMPILED_XLA_GAP_P90_US,
     CORE_LIMITS,
     DCP_COLLECTIVES_PER_ATTN_LAYER,
+    DCP_ELIGIBLE_PHASES,
     DECODER_COVERAGE_STATEMENT,
     DEFAULT_CHIP,
     DEFAULT_LAUNCH_GAP_FLOOR_US,
@@ -80,9 +81,11 @@ from .specs import (
 )
 from .vmem import (
     _mesh_divisibility_reasons,
+    active_fusion_break_layers,
     effective_pcp,
     effective_tp,
     exceeds_default_buckets,
+    fusion_break_layer_groups,
     validate_advise_inputs,
 )
 
@@ -1393,7 +1396,7 @@ def _scope_sync_boundaries(
             scope_context.local_attn_layers > 0
             and workload.dcp > 1
             and (workload.dcp & (workload.dcp - 1)) == 0
-            and workload.phase in FUSED_ELIGIBLE_PHASES
+            and workload.phase in DCP_ELIGIBLE_PHASES
         )
     )
     if not has_any_collectives:
@@ -1433,7 +1436,10 @@ def _collective_hop_counts(
         else 0
     )
     a2a_factor_hops = a2a_hops if scope_context.eff_tp > 1 else 0
-    if scope_context.has_dsa:
+    if scope_context.has_dsa and (
+        scope_context.dcp_post_attn_hops > 0
+        or scope_context.dcp_query_all_gather_hops > 0
+    ):
         dcp_total_hops = (
             scope_context.dcp_post_attn_hops + scope_context.dcp_query_all_gather_hops
         )
@@ -1442,7 +1448,7 @@ def _collective_hop_counts(
         scope_context.local_attn_layers > 0
         and workload.dcp > 1
         and (workload.dcp & (workload.dcp - 1)) == 0
-        and workload.phase in FUSED_ELIGIBLE_PHASES
+        and workload.phase in DCP_ELIGIBLE_PHASES
     ):
         dcp_total_hops = (
             scope_context.local_attn_layers
@@ -1723,15 +1729,16 @@ def _resolve_flags(inputs: _EvalInputs, selection: _ScopeSelection) -> tuple[str
         if selection.fastest.scope in MULTI_LAYER_FUSED_SCOPES and microbatched
         else 1
     )
-    whole_step_ok = any(
-        estimate.scope == "whole_step" and estimate.feasible
+    has_feasible_multi_layer_scope = any(
+        estimate.scope in MULTI_LAYER_FUSED_SCOPES and estimate.feasible
         for estimate in inputs.estimates
     )
     candidates = (
         (selection.fastest.num_vmem_splits > summed_calls, "multi_call_unmodeled"),
-        (microbatched and whole_step_ok, "microbatch_rerun"),
+        (microbatched and has_feasible_multi_layer_scope, "microbatch_rerun"),
         (
-            whole_step_ok and exceeds_default_buckets(workload, rows_per_call),
+            has_feasible_multi_layer_scope
+            and exceeds_default_buckets(workload, rows_per_call),
             "above_default_buckets",
         ),
         (selection.hbm_pool_overflow, "hbm_pool_overflow"),
@@ -1841,6 +1848,8 @@ def _apply_saturation_comparison(
         dcp=workload.dcp,
         pcp=workload.pcp,
         layer_groups=workload.layer_groups,
+        execution=workload.effective_execution,
+        host_table_hbm_overrides=workload.effective_host_table_hbm_overrides,
     )
     if current_layout.label() == preset.saturation.label():
         return outcome
@@ -2181,16 +2190,9 @@ def _evaluate_layout_row(
     """Evaluate one `ParallelLayout` for `compare_parallelism_candidates`."""
     per_replica_batch = max(1, template.batch)
     workload = replace(
-        template,
+        template.with_layout(layout),
         batch=per_replica_batch * layout.dp,
         isl=template.isl or template.context or WorkloadSpec().isl,
-        tp=layout.tp,
-        ep=layout.ep,
-        dp=layout.dp,
-        pp=layout.pp,
-        dcp=layout.dcp,
-        pcp=layout.pcp,
-        layer_groups=layout.layer_groups,
         objective="step",
     )
     report = advise(profile_obj, workload, chip_spec, measurements=measurements_data)
@@ -2314,24 +2316,29 @@ def _format_partition_runs(groups: tuple[int, ...]) -> str:
     )
 
 
+def preset_layer_groups(model_name: str, workload: WorkloadSpec) -> tuple[int, ...]:
+    """Return explicit `workload.layer_groups` or matching preset layer partition."""
+    if workload.layer_groups:
+        return workload.layer_groups
+    preset = DEPLOYMENT_PRESETS.get(model_name.lower())
+    if preset is None:
+        return ()
+    if workload.phase == "prefill":
+        return preset.prefill.layer_groups
+    if workload.dp > 1 and preset.saturation is not None:
+        return preset.saturation.layer_groups
+    return preset.decode.layer_groups
+
+
 def _candidate_layer_partitions(
     model_name: str,
     num_layers: int,
     workload: WorkloadSpec,
+    *,
+    break_layers: tuple[int, ...] = (),
 ) -> tuple[tuple[int, ...], list[tuple[str, tuple[int, ...], bool]]]:
     """Return `(listed_groups, [(label, groups, is_listed), ...])` for `num_layers`."""
-    if workload.layer_groups:
-        listed_groups = workload.layer_groups
-    else:
-        preset = DEPLOYMENT_PRESETS.get(model_name.lower())
-        if preset is None:
-            listed_groups = ()
-        elif workload.phase == "prefill":
-            listed_groups = preset.prefill.layer_groups
-        elif workload.dp > 1 and preset.saturation is not None:
-            listed_groups = preset.saturation.layer_groups
-        else:
-            listed_groups = preset.decode.layer_groups
+    listed_groups = preset_layer_groups(model_name, workload)
 
     partitions: list[tuple[str, tuple[int, ...], bool]] = []
     seen: set[tuple[int, ...]] = set()
@@ -2354,6 +2361,9 @@ def _candidate_layer_partitions(
             base_size, rem = divmod(num_layers, count)
             groups = tuple(base_size + (1 if idx < rem else 0) for idx in range(count))
             _add(f"{count} {'group' if count == 1 else 'groups'}", groups)
+    break_groups = fusion_break_layer_groups(num_layers, break_layers)
+    if break_groups:
+        _add(f"fusion-break {len(break_groups)} groups", break_groups)
     if sum(listed_groups) == num_layers:
         _add(f"listed {len(listed_groups)} groups", listed_groups)
     _add("1 per layer", (1,) * num_layers)
@@ -2400,8 +2410,12 @@ def search_layer_groups(
     mesh_valid = not _mesh_divisibility_reasons(
         model_profile, effective_workload, chip_spec
     )
+    break_layers = active_fusion_break_layers(model_profile, effective_workload)
     listed_groups, partitions = _candidate_layer_partitions(
-        model_profile.name, model_profile.num_layers, effective_workload
+        model_profile.name,
+        model_profile.num_layers,
+        effective_workload,
+        break_layers=break_layers,
     )
     base_eval = _evaluate_scopes_with_context(
         model_profile,

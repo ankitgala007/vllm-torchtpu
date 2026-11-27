@@ -24,14 +24,20 @@ import re
 import socket
 import tempfile
 import threading
-from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 from xml.parsers import expat
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import (
+    HTTP_STATUS_BAD_REQUEST,
+    HTTP_STATUS_OK,
+    load_hf_snapshot_config,
+    post_json,
+    running_workbench_server,
+)
 from tests.megakernel.test_advisor_calibrate import (
     _build_perfetto_trace,
     _build_xplane_bytes,
@@ -44,15 +50,12 @@ from vllm_torchtpu.megakernel.advisor.serve import (
     MAX_TCP_PORT,
     _format_server_url,
     _select_server_class,
-    _workload_from_json,
     validate_loopback_host,
 )
+from vllm_torchtpu.megakernel.advisor.specs import workload_spec_from_mapping
 from vllm_torchtpu.megakernel.advisor.verdict import ROUND_US_DECIMALS
 from vllm_torchtpu.megakernel.core import errors
 from vllm_torchtpu.megakernel.core.exec_spec import Tiles
-
-if TYPE_CHECKING:
-    from collections.abc import Generator
 
 SVG_BLOCK_RE = re.compile(r"<svg\b.*?</svg>", re.DOTALL)
 ADVISOR_DATA_RE = re.compile(
@@ -68,8 +71,6 @@ BANNED_JS_PHYSICS_SYMBOLS: tuple[str, ...] = (
     "traceEventsToMeas",
     "buildLiveBucketSchedule",
 )
-HTTP_STATUS_OK = 200
-HTTP_STATUS_BAD_REQUEST = 400
 HTTP_STATUS_PAYLOAD_TOO_LARGE = 413
 ARGPARSE_USAGE_EXIT_CODE = 2
 TEST_IPV6_PORT = 8765
@@ -104,30 +105,6 @@ def _expect_list(value: object) -> list[object]:
     return cast("list[object]", value)
 
 
-@contextmanager
-def _running_workbench_server(
-    model_slug: str = "qwen3.5-397b",
-    chip_name: str = "tpu7x",
-) -> Generator[tuple[str, int]]:
-    """Start an ephemeral loopback workbench server and yield `(host, port)`."""
-    server = advisor.create_workbench_server(
-        model=model_slug,
-        chip=chip_name,
-        host="127.0.0.1",
-        port=0,
-    )
-    host = str(server.server_address[0])
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield host, port
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5.0)
-
-
 def _get_text(host: str, port: int, path: str) -> tuple[int, str]:
     """Send an HTTP GET request over loopback and return `(status, body_text)`."""
     conn = http.client.HTTPConnection(host, port, timeout=15.0)
@@ -135,29 +112,6 @@ def _get_text(host: str, port: int, path: str) -> tuple[int, str]:
         conn.request("GET", path)
         resp = conn.getresponse()
         return resp.status, resp.read().decode("utf-8")
-    finally:
-        conn.close()
-
-
-def _post_json(
-    host: str,
-    port: int,
-    path: str,
-    payload: dict[str, object],
-) -> tuple[int, dict[str, object]]:
-    """Send a JSON HTTP POST request and return `(status_code, decoded_json)`."""
-    body = json.dumps(payload).encode("utf-8")
-    conn = http.client.HTTPConnection(host, port, timeout=30.0)
-    try:
-        conn.request(
-            "POST",
-            path,
-            body=body,
-            headers={"Content-Type": "application/json"},
-        )
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8")
-        return resp.status, json.loads(raw)
     finally:
         conn.close()
 
@@ -184,7 +138,7 @@ def test_serve_api_advise_matches_python_api(model_slug: str) -> None:
     expected_waterfall = json.loads(
         json.dumps(dataclasses.asdict(advisor.workbench.compute_waterfall_bars(report)))
     )
-    with _running_workbench_server(model_slug=model_slug) as (host, port):
+    with running_workbench_server(model_slug) as (host, port):
         get_status, html_text = _get_text(host, port, "/")
         assert get_status == HTTP_STATUS_OK
         match = ADVISOR_DATA_RE.search(html_text)
@@ -196,7 +150,7 @@ def test_serve_api_advise_matches_python_api(model_slug: str) -> None:
         assert "zero_floor_report" not in default_eval
         assert set(default_eval) == {"report", "waterfall"}
 
-        status, response_body = _post_json(
+        status, response_body = post_json(
             host,
             port,
             "/api/advise",
@@ -227,8 +181,8 @@ def test_serve_api_phase_map_matches_bucket_schedule() -> None:
     sweep = advisor.advise_regimes(model_slug, "tpu7x")
     expected_schedule = advisor.build_bucket_schedule(sweep).to_dict()
 
-    with _running_workbench_server(model_slug=model_slug) as (host, port):
-        status, payload = _post_json(
+    with running_workbench_server(model_slug) as (host, port):
+        status, payload = post_json(
             host,
             port,
             "/api/phase_map",
@@ -307,8 +261,8 @@ def test_serve_api_calibrate_parses_trace_formats(
         options=advisor.CalibrateOptions(chip="tpu7x", model="qwen3.5-397b"),
     )
 
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        status, body = _post_json(
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        status, body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -324,7 +278,7 @@ def test_serve_api_calibrate_parses_trace_formats(
             key: val for key, val in expected.items() if key != "source"
         }
 
-        advise_status, advise_body = _post_json(
+        advise_status, advise_body = post_json(
             host,
             port,
             "/api/advise",
@@ -345,8 +299,8 @@ def test_serve_api_calibrate_rejects_bad_payloads_and_cleans_tempdirs() -> None:
     temp_root = Path(tempfile.gettempdir())
     before_upload_dirs = {entry.name for entry in temp_root.glob("mka_wb_upload_*")}
 
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        bad_status, bad_body = _post_json(
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        bad_status, bad_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -358,7 +312,7 @@ def test_serve_api_calibrate_rejects_bad_payloads_and_cleans_tempdirs() -> None:
         assert bad_status == HTTP_STATUS_BAD_REQUEST
         assert "Invalid JSON upload" in str(bad_body["error"])
 
-        trav_status, trav_body = _post_json(
+        trav_status, trav_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -550,18 +504,11 @@ def test_serve_cli_supports_config_flag_and_rejects_mutual_exclusion(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verify `advisor serve --config` works, calibrates, and enforces exclusivity."""
-    snapshot_path = (
-        Path(__file__).resolve().parent
-        / "data"
-        / "advisor"
-        / "hf_configs"
-        / "qwen3.5-397b.json"
-    )
     cfg_dir = tmp_path / "custom_qwen_dir"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     hf_cfg_path = cfg_dir / "config.json"
     hf_cfg_path.write_text(
-        json.dumps(json.loads(snapshot_path.read_text(encoding="utf-8"))["config"]),
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")),
         encoding="utf-8",
     )
     export_path = tmp_path / "config_workbench.html"
@@ -596,7 +543,7 @@ def test_serve_cli_supports_config_flag_and_rejects_mutual_exclusion(
         perfetto_bytes = json.dumps(
             _build_perfetto_trace(synthetic_default=True)
         ).encode("utf-8")
-        cal_status, cal_body = _post_json(
+        cal_status, cal_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -827,8 +774,8 @@ def test_serve_api_rejects_invalid_json_types_and_zero_efficiencies(
     error_fragment: str,
 ) -> None:
     """Verify `POST /api/advise` fails closed on invalid JSON payload fields."""
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        status, body = _post_json(host, port, "/api/advise", payload)
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        status, body = post_json(host, port, "/api/advise", payload)
         assert status == HTTP_STATUS_BAD_REQUEST
         assert error_fragment in str(body["error"])
 
@@ -880,8 +827,8 @@ def test_phase_map_supports_dp_gt_1_prefill_and_verify(
     payload: dict[str, object],
 ) -> None:
     """Verify `POST /api/phase_map` succeeds without invalid cells on prefill/verify."""
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        status, response_body = _post_json(host, port, "/api/phase_map", payload)
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        status, response_body = post_json(host, port, "/api/phase_map", payload)
         assert status == HTTP_STATUS_OK
         cells = _expect_list(response_body["cells"])
         assert cells
@@ -1356,7 +1303,7 @@ def test_serve_api_advise_roundtrips_serialized_regime_workloads(
     model_slug: str,
     label_prefix: str,
 ) -> None:
-    """Verify `_workload_from_json` and `POST /api/advise` preserve regime fields."""
+    """Verify `workload_spec_from_mapping` and `POST /api/advise` preserve fields."""
     sweep = advisor.advise_regimes(
         model_slug,
         "tpu7x",
@@ -1367,7 +1314,7 @@ def test_serve_api_advise_roundtrips_serialized_regime_workloads(
     entry = next(
         regime for regime in sweep.regimes if regime.label.startswith(label_prefix)
     )
-    parsed_workload = _workload_from_json(entry.workload)
+    parsed_workload = workload_spec_from_mapping(entry.workload)
     raw_groups = _expect_list(entry.workload["layer_groups"])
     assert parsed_workload.chunk_size == entry.workload["chunk_size"]
     assert parsed_workload.layer_groups == tuple(raw_groups)
@@ -1377,8 +1324,8 @@ def test_serve_api_advise_roundtrips_serialized_regime_workloads(
     assert parsed_workload.prefix_hit_rate == entry.workload["prefix_hit_rate"]
     assert parsed_workload.dispatch_regime == "auto"
 
-    with _running_workbench_server(model_slug=model_slug) as (host, port):
-        status, response_body = _post_json(host, port, "/api/advise", entry.workload)
+    with running_workbench_server(model_slug) as (host, port):
+        status, response_body = post_json(host, port, "/api/advise", entry.workload)
         assert status == HTTP_STATUS_OK
         assert set(response_body) == {"report", "waterfall"}
         report = _expect_dict(response_body["report"])
@@ -1489,7 +1436,7 @@ def _send_raw_request(
 
 def test_serve_rejects_foreign_host_header_with_403() -> None:
     """Verify `GET` and `POST` refuse foreign `Host` headers with HTTP 403 JSON."""
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+    with running_workbench_server("qwen3.5-397b") as (host, port):
         get_status, get_body = _send_raw_request(
             (host, port),
             "GET",
@@ -1539,7 +1486,7 @@ def test_serve_rejects_foreign_origin_and_non_json_post_leaving_state_unchanged(
             ).decode("ascii"),
         }
     ).encode("utf-8")
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+    with running_workbench_server("qwen3.5-397b") as (host, port):
         csrf_status, csrf_body = _send_raw_request(
             (host, port),
             "POST",
@@ -1567,7 +1514,7 @@ def test_serve_rejects_foreign_origin_and_non_json_post_leaving_state_unchanged(
         assert plain_status == HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE
         assert "error" in json.loads(plain_body)
 
-        adv_status, adv_body = _post_json(
+        adv_status, adv_body = post_json(
             host,
             port,
             "/api/advise",
@@ -1592,7 +1539,7 @@ def test_serve_accepts_same_origin_requests_across_routes_and_loopback_hosts() -
         }
     ).encode("utf-8")
 
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+    with running_workbench_server("qwen3.5-397b") as (host, port):
         origin = f"http://{host}:{port}"
         for get_route in ("/", "/index.html"):
             get_status, html_text = _send_raw_request(

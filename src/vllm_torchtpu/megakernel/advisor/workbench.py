@@ -41,8 +41,10 @@ from .specs import (
     as_scalar_number,
     as_sequence,
     workload_spec_from_mapping,
+    workload_spec_from_serialized,
 )
 from .verdict import ROUND_US_DECIMALS, advise
+from .vmem import effective_pcp
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -135,17 +137,6 @@ def _select_knob(
     )
 
 
-def _coerce_workload(workload: WorkloadSpec | Mapping[str, object]) -> WorkloadSpec:
-    """Convert a serialized `RegimeEntry.workload` mapping into `WorkloadSpec`."""
-    if type(workload) is WorkloadSpec:
-        return workload
-    workload_map = as_mapping(workload)
-    if workload_map is None:
-        msg = f"Expected WorkloadSpec or Mapping, got {type(workload).__name__}"
-        raise TypeError(msg)
-    return workload_spec_from_mapping(workload_map)
-
-
 def _find_scope_estimate(
     report: AdvisorReport, scope_name: FusionScope
 ) -> ScopeEstimate:
@@ -211,13 +202,44 @@ def evaluate_workbench_payload(
     measurements: MeasurementsData | None = None,
 ) -> dict[str, object]:
     """Evaluate `advise()` in Python and return serialized report and waterfall."""
-    resolved_workload = _coerce_workload(workload)
+    resolved_workload = (
+        workload
+        if isinstance(workload, WorkloadSpec)
+        else workload_spec_from_mapping(workload)
+    )
     report = advise(profile, resolved_workload, chip_spec, measurements=measurements)
     waterfall = compute_waterfall_bars(report)
     return {
         "report": report.to_dict(),
         "waterfall": asdict(waterfall),
     }
+
+
+def _sweep_reference_workload(
+    sweep: AdvisorSweepReport, *, phase: Phase = DEFAULT_PHASE
+) -> WorkloadSpec:
+    """Derive a default workload from the sweep's decode reference regime."""
+    ref_workload = next(
+        (
+            entry.workload
+            for entry in sweep.regimes
+            if entry.label.startswith("Decode Med")
+        ),
+        next(
+            (entry.workload for entry in sweep.regimes if entry.phase == "decode"),
+            sweep.regimes[0].workload if sweep.regimes else {},
+        ),
+    )
+    ref_spec = workload_spec_from_serialized(ref_workload)
+    return replace(
+        ref_spec,
+        phase=phase,
+        batch=RECOMMEND_DEFAULT_BATCH,
+        isl=DEFAULT_PREFILL_ISL,
+        context=0,
+        chunk_size=0,
+        batch_explicit=False,
+    ).with_layout(sweep.parallelism, align_batch=True)
 
 
 def build_phase_map_payload(
@@ -229,27 +251,20 @@ def build_phase_map_payload(
 ) -> dict[str, object]:
     """Evaluate the 2D (tokens x context) winning-scope grid and schedule."""
     map_options = options or PhaseMapOptions()
-    phase, parallelism = map_options.phase, sweep.parallelism
-    reference_workload = map_options.base_workload or WorkloadSpec(
-        phase=phase,
-        batch=RECOMMEND_DEFAULT_BATCH,
-        tp=parallelism.tp,
-        ep=parallelism.ep,
-        dp=parallelism.dp,
-        pp=parallelism.pp,
-        dcp=parallelism.dcp,
-        pcp=parallelism.pcp,
-        layer_groups=parallelism.layer_groups,
+    phase = map_options.phase
+    reference_workload = map_options.base_workload or _sweep_reference_workload(
+        sweep, phase=phase
     )
     dp_size = max(1, reference_workload.dp)
+    eff_pcp = effective_pcp(replace(reference_workload, phase=phase))
     token_grid = PHASE_PREFILL_TOKEN_GRID if phase == "prefill" else PHASE_TOKEN_GRID
     cells: list[dict[str, object]] = []
     for context_tokens in PHASE_CONTEXT_GRID:
         for token_count in token_grid:
             if phase == "prefill":
                 cell_batch = dp_size
-                cell_isl = max(token_count, context_tokens)
-                cell_chunk = token_count
+                cell_chunk = token_count * eff_pcp
+                cell_isl = max(cell_chunk, context_tokens)
                 cell_spec = 0
             elif phase == "verify":
                 cell_spec = max(1, reference_workload.spec_tokens)
@@ -326,17 +341,7 @@ def build_workbench_seed(
     if regime_evals:
         default_eval = regime_evals[0]
     else:
-        fallback_workload = WorkloadSpec(
-            phase=DEFAULT_PHASE,
-            batch=RECOMMEND_DEFAULT_BATCH,
-            tp=parallelism.tp,
-            ep=parallelism.ep,
-            dp=parallelism.dp,
-            pp=parallelism.pp,
-            dcp=parallelism.dcp,
-            pcp=parallelism.pcp,
-            layer_groups=parallelism.layer_groups,
-        )
+        fallback_workload = _sweep_reference_workload(sweep, phase=DEFAULT_PHASE)
         default_eval = evaluate_workbench_payload(
             profile, fallback_workload, chip_spec, measurements=measurements
         )
@@ -444,7 +449,7 @@ def _render_sidebar_controls(sweep: AdvisorSweepReport, vmem_max_mib: float) -> 
         'placeholder="TPOT ms"/></div>'
         '<button class="wb-mini-btn" type="button" '
         'onclick="wbApplyLittlesLaw()">Apply</button></details>'
-        + _range_knob("seq-tokens", "Tokens/Seq", "1", (1, 8192, 1, 1))
+        + _range_knob("seq-tokens", "Tokens/Seq", "1", (1, 16384, 1, 1))
         + _range_knob("context", "Context (S)", "4K", (512, 1048576, 1, 4096))
         + '<details class="wb-eta-details"><summary>6-Axis Mesh</summary>'
         f'<div class="wb-mesh-grid">{mesh_grid}</div></details>'
@@ -638,7 +643,7 @@ def _render_workbench_shell(
         '<pre class="wb-formula" id="wb-bucket-schedule-pre"></pre>'
         "</div></div></section>"
         '<aside class="wb-inspector">'
-        '<div class="wb-sec-title">Proof-Ladder Inspector</div>'
+        '<div class="wb-sec-title">Megakernel Advisor Inspector</div>'
         '<div id="wb-deriv-drawer"></div></aside></main>'
     )
 

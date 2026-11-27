@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import (
+    load_hf_snapshot,
+    load_hf_snapshot_config,
+)
 from tests.megakernel.test_advisor_bounds import iter_case_grid
 from tests.megakernel.test_advisor_serving_sanity import (
     MAX_SHOWN_VIOLATIONS,
@@ -38,10 +42,6 @@ from tests.megakernel.test_advisor_serving_sanity import (
     _apply_moe_setting,
     _check_scope_envelope_invariants,
     _check_verdict_and_core_invariants,
-)
-from tests.megakernel.test_advisor_specs import (
-    HF_CONFIG_DIR,
-    load_qwen35_snapshot_config,
 )
 from vllm_torchtpu import megakernel as mk
 from vllm_torchtpu.megakernel import advisor
@@ -55,8 +55,8 @@ from vllm_torchtpu.megakernel.advisor import (
 )
 from vllm_torchtpu.megakernel.advisor.chips import resolve_chip_spec
 from vllm_torchtpu.megakernel.advisor.regimes import (
+    _build_disagg_handoff,
     _build_reference_workloads,
-    _compute_disagg_handoff,
     _with_preset_prefill,
 )
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
@@ -304,7 +304,9 @@ def test_cli_parameterized_validation_errors(
 ) -> None:
     """Verify parameterized CLI validation boundaries raise `MegakernelConfigError`."""
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(load_qwen35_snapshot_config()), encoding="utf-8")
+    config_file.write_text(
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
+    )
     with pytest.raises(MegakernelConfigError, match=expected_match):
         advisor.main(["--config", str(config_file), *extra_args])
 
@@ -508,7 +510,9 @@ def test_cli_json_and_plain_text_outputs(
 ) -> None:
     """Verify CLI plain-text, JSON output, `--state-dtype`, and missing paths."""
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(load_qwen35_snapshot_config()), encoding="utf-8")
+    config_file.write_text(
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
+    )
     base_args = [
         "--config",
         str(config_file),
@@ -1033,10 +1037,9 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
     assert sweep.disagg_handoff.kv_wire_mb == pytest.approx(
         expected_kv_wire_mb, abs=0.01
     )
-    doubled = _compute_disagg_handoff(
+    doubled = _build_disagg_handoff(
         glm_profile,
         resolve_chip_spec("tpu7x"),
-        advisor.DEPLOYMENT_PRESETS["glm-5.2"],
         None,
         isl=2 * sweep.disagg_handoff.isl,
     )
@@ -1050,6 +1053,97 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
         in table_text
     )
     assert KERNEL_NAME_DENYLIST.search(table_text) is None
+
+
+@pytest.mark.parametrize(
+    "preset_slug",
+    [
+        model_slug
+        for model_slug in sorted(models.MODEL_PRESETS)
+        if advisor.resolve_model_profile(model_slug).sparse_attn is None
+    ],
+)
+def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
+    preset_slug: str,
+) -> None:
+    """Verify P/D handoff wire payload matches geometry-derived KV, DSA, and state."""
+    # Presets with sparse attention are covered in test_advisor_sparse_hc_primitives.py.
+    profile = advisor.resolve_model_profile(preset_slug)
+    isl = constants.DEFAULT_PREFILL_ISL
+    kv_dtype = constants.canonical_kv_dtype(profile.kv_dtype)
+    kv_elem_bytes = constants.DTYPE_BYTES[kv_dtype]
+    if profile.kv_lora_rank > 0:
+        kv_bytes_per_token = (
+            (profile.kv_lora_rank + profile.qk_rope_head_dim)
+            * kv_elem_bytes
+            * profile.kv_compress_factor
+        )
+    else:
+        kv_bytes_per_token = (
+            2.0
+            * profile.num_kv_heads
+            * profile.head_dim
+            * kv_elem_bytes
+            * profile.kv_compress_factor
+        )
+    expected_kv_wire = profile.num_attention_layers * isl * kv_bytes_per_token
+    if profile.num_indexer_layers > 0 and profile.index_topk > 0:
+        raw_indexer_bytes = profile.index_head_dim + math.ceil(
+            profile.index_head_dim / constants.INDEXER_SCALE_BLOCK_SIZE
+        )
+        aligned_indexer_bytes = (
+            (raw_indexer_bytes + constants.WORD_ALIGN_BYTES - 1)
+            // constants.WORD_ALIGN_BYTES
+        ) * constants.WORD_ALIGN_BYTES
+        expected_kv_wire += profile.num_indexer_layers * isl * aligned_indexer_bytes
+
+    state_elem_bytes = constants.DTYPE_BYTES[profile.state_dtype.lower()]
+    z_dim = profile.linear_value_heads * profile.linear_value_dim
+    qkv_linear = 2 * profile.linear_key_heads * profile.linear_key_dim + z_dim
+    expected_state_wire = profile.num_linear_layers * (
+        z_dim * profile.linear_key_dim + qkv_linear * profile.linear_conv_kernel
+    ) * state_elem_bytes + sum(
+        table.state_bytes_per_request for table in profile.host_tables
+    )
+
+    sweep = advisor.advise_regimes(profile, "tpu7x")
+    handoff = sweep.disagg_handoff
+    assert handoff is not None
+    assert handoff.isl == isl
+    # DisaggHandoffSpec wire fields round to 2 decimal places in MB (1e6 bytes).
+    handoff_mb_decimals = 2
+    handoff_mb_half_unit = 0.5 * 10.0 ** (-handoff_mb_decimals)
+    bytes_per_mb = 1_000_000.0
+    assert handoff.kv_wire_mb == pytest.approx(
+        expected_kv_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert handoff.state_wire_mb == pytest.approx(
+        expected_state_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert handoff.total_wire_mb == pytest.approx(
+        (expected_kv_wire + expected_state_wire) / bytes_per_mb,
+        abs=handoff_mb_half_unit,
+    )
+    table_text = advisor.format_regime_table(sweep)
+    assert (
+        f"KV={handoff.kv_wire_mb:.2f} MB + state={handoff.state_wire_mb:.2f} MB"
+        in table_text
+    )
+
+    scaled_handoff = _build_disagg_handoff(
+        profile, resolve_chip_spec("tpu7x"), None, isl=2 * isl
+    )
+    assert scaled_handoff.isl == 2 * isl
+    assert scaled_handoff.kv_wire_mb == pytest.approx(
+        (2.0 * expected_kv_wire) / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert scaled_handoff.state_wire_mb == pytest.approx(
+        expected_state_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert scaled_handoff.total_wire_mb == pytest.approx(
+        (2.0 * expected_kv_wire + expected_state_wire) / bytes_per_mb,
+        abs=handoff_mb_half_unit,
+    )
 
 
 def _assert_capped_crossover(
@@ -1249,9 +1343,7 @@ def test_cli_prints_evidence_blockers_and_inputs(
     tmp_path: Path,
 ) -> None:
     """Verify summary prints physics winner, Core Readiness, Evidence, and blockers."""
-    glm_snapshot = json.loads(
-        (HF_CONFIG_DIR / "glm-5.2.json").read_text(encoding="utf-8")
-    )
+    glm_snapshot = load_hf_snapshot("glm-5.2")
     config_path = tmp_path / "glm_5_2_config.json"
     config_path.write_text(json.dumps(glm_snapshot["config"]), encoding="utf-8")
     exit_code = advisor.main(["--model", str(config_path), "--tp", "16", "--explain"])
@@ -1701,7 +1793,7 @@ def test_cli_accepts_model_dir_and_hbm_utilization_cap(
     model_dir = tmp_path / "qwen_local_dir"
     model_dir.mkdir(parents=True, exist_ok=True)
     (model_dir / "config.json").write_text(
-        json.dumps(load_qwen35_snapshot_config()), encoding="utf-8"
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
     )
     cap_fraction = 0.85
     exit_code = advisor.main(
@@ -1975,9 +2067,7 @@ def test_cli_rejects_empty_and_directory_values(
 ) -> None:
     """Reject empty, whitespace, and directory values on CLI path and name flags."""
     monkeypatch.chdir(tmp_path)
-    qwen_snapshot = json.loads(
-        (HF_CONFIG_DIR / "qwen3.5-397b.json").read_text(encoding="utf-8")
-    )
+    qwen_snapshot = load_hf_snapshot("qwen3.5-397b")
     (tmp_path / "config.json").write_text(
         json.dumps(qwen_snapshot["config"]), encoding="utf-8"
     )
@@ -2245,113 +2335,6 @@ def test_format_regime_table_empty_sweep_and_compact_blocker_rows() -> None:
     assert "Core Blockers: blocker_a, blocker_b, blocker_c, blocker_d" in triage_part
 
 
-def _opt_workload_float(workload_map: Mapping[str, object], key: str) -> float | None:
-    """Return optional finite float from `workload_map[key]` or `None`."""
-    raw = workload_map.get(key)
-    return None if raw is None else specs.scalar_float(raw, key)
-
-
-def _rebuild_sweep_workload(
-    workload_map: Mapping[str, object],
-) -> advisor.WorkloadSpec:
-    """Rebuild an unpinned `WorkloadSpec` from a serialized `RegimeEntry.workload`."""
-    eff_raw = specs.as_mapping(workload_map.get("efficiency"))
-    efficiency = (
-        advisor.EfficiencySpec(
-            eta_hbm=specs.scalar_float(eff_raw["eta_hbm"], "eta_hbm"),
-            eta_dense=specs.scalar_float(eff_raw["eta_dense"], "eta_dense"),
-            eta_moe_grouped=specs.scalar_float(
-                eff_raw["eta_moe_grouped"], "eta_moe_grouped"
-            ),
-            eta_ici=specs.scalar_float(eff_raw["eta_ici"], "eta_ici"),
-        )
-        if eff_raw is not None
-        else advisor.EfficiencySpec()
-    )
-    ring_raw = specs.as_mapping(workload_map.get("ring_plan"))
-    ring_plan = (
-        advisor.RingPlan(
-            dense_slots=specs.scalar_int(ring_raw["dense_slots"], "dense_slots"),
-            expert_slots=specs.scalar_int(ring_raw["expert_slots"], "expert_slots"),
-            dense_slot_bytes=specs.scalar_int(
-                ring_raw["dense_slot_bytes"], "dense_slot_bytes"
-            ),
-            expert_slot_bytes=specs.scalar_int(
-                ring_raw["expert_slot_bytes"], "expert_slot_bytes"
-            ),
-            compiler_spill_reserve_bytes=specs.scalar_int(
-                ring_raw["compiler_spill_reserve_bytes"],
-                "compiler_spill_reserve_bytes",
-            ),
-        )
-        if ring_raw is not None
-        else None
-    )
-    return advisor.WorkloadSpec(
-        phase=cast("advisor.Phase", str(workload_map["phase"])),
-        batch=specs.scalar_int(workload_map["batch"], "batch"),
-        isl=specs.scalar_int(workload_map["isl"], "isl"),
-        osl=specs.scalar_int(workload_map["osl"], "osl"),
-        context=specs.scalar_int(workload_map["context"], "context"),
-        prefix_hit_rate=specs.scalar_float(
-            workload_map["prefix_hit_rate"], "prefix_hit_rate"
-        ),
-        spec_tokens=specs.scalar_int(workload_map["spec_tokens"], "spec_tokens"),
-        chunk_size=specs.scalar_int(workload_map["chunk_size"], "chunk_size"),
-        microbatches=specs.scalar_int(workload_map["microbatches"], "microbatches"),
-        tp=specs.scalar_int(workload_map["tp"], "tp"),
-        pp=specs.scalar_int(workload_map["pp"], "pp"),
-        dp=specs.scalar_int(workload_map["dp"], "dp"),
-        ep=specs.scalar_int(workload_map["ep"], "ep"),
-        kv_split=specs.scalar_int(workload_map["kv_split"], "kv_split"),
-        dcp=specs.scalar_int(workload_map["dcp"], "dcp"),
-        pcp=specs.scalar_int(workload_map["pcp"], "pcp"),
-        segment_layers=specs.scalar_int(
-            workload_map["segment_layers"], "segment_layers"
-        ),
-        layer_groups=specs.int_tuple(workload_map.get("layer_groups"), "layer_groups"),
-        moe_mode=cast("advisor.MoEMode", str(workload_map["moe_mode"])),
-        vmem_alias=specs.scalar_bool(workload_map["vmem_alias"], "vmem_alias"),
-        vmem_fit_headroom=specs.scalar_bool(
-            workload_map["vmem_fit_headroom"], "vmem_fit_headroom"
-        ),
-        op_overhead_us=specs.scalar_float(
-            workload_map["op_overhead_us"], "op_overhead_us"
-        ),
-        vmem_budget_mib=_opt_workload_float(workload_map, "vmem_budget_mib"),
-        dma_buffers=specs.scalar_int(workload_map["dma_buffers"], "dma_buffers"),
-        ring_plan=ring_plan,
-        objective=cast("advisor.ObjectiveMode", str(workload_map["objective"])),
-        hbm_utilization_cap=specs.scalar_float(
-            workload_map["hbm_utilization_cap"], "hbm_utilization_cap"
-        ),
-        dispatch_regime=cast(
-            "advisor.DispatchRegime", str(workload_map["dispatch_regime"])
-        ),
-        efficiency=efficiency,
-        max_rows_per_call=specs.scalar_int(
-            workload_map["max_rows_per_call"], "max_rows_per_call"
-        ),
-        host_head_per_op_us=specs.scalar_float(
-            workload_map["host_head_per_op_us"], "host_head_per_op_us"
-        ),
-        host_head_fused_us=specs.scalar_float(
-            workload_map["host_head_fused_us"], "host_head_fused_us"
-        ),
-        host_head_explicit=specs.scalar_bool(
-            workload_map["host_head_explicit"], "host_head_explicit"
-        ),
-        per_op_step_us=_opt_workload_float(workload_map, "per_op_step_us"),
-        step_coverage=_opt_workload_float(workload_map, "step_coverage"),
-        batch_explicit=specs.scalar_bool(
-            workload_map["batch_explicit"], "batch_explicit"
-        ),
-        latent_proj_tp=specs.scalar_int(
-            workload_map.get("latent_proj_tp", 0), "latent_proj_tp"
-        ),
-    )
-
-
 def _check_regime_entry_against_per_op(
     entry: advisor.RegimeEntry,
     tag: str,
@@ -2401,8 +2384,13 @@ def test_sweep_regime_grid_cross_field_invariants(
         tag = f"{preset_slug} | {entry.label}"
         if moe_setting == "unpinned":
             _check_regime_entry_against_per_op(entry, tag, violations)
-        rebuilt = _rebuild_sweep_workload(entry.workload)
+        rebuilt = specs.workload_spec_from_mapping(entry.workload)
+        if moe_setting == "unpinned":
+            # Reset serialized pinning so unpinned sweep re-evaluates MoE mode search.
+            rebuilt = dataclasses.replace(rebuilt, moe_mode_explicit=False)
         workload = _apply_moe_setting(rebuilt, moe_setting)
+        if moe_setting == "unpinned":
+            assert not workload.moe_mode_explicit
         report = advisor.advise(profile, workload, "tpu7x")
         _check_scope_envelope_invariants(report, tag, violations)
         _check_verdict_and_core_invariants(report, tag, violations)

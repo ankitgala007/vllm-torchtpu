@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, get_args
 
@@ -43,16 +43,23 @@ from .constants import (
     PUBLIC_MEASUREMENT_ALIASES,
     STRUCTURAL_LAYER_TAGS,
     SUPPORTED_ONCHIP_FAMILIES,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
     VALID_COLLECTIVE_PATHS,
     VALID_DMA_BUFFERS,
+    DcpSpan,
+    ExecutionMode,
+    FusionScope,
     GainBasis,
+    HostTableShardAxis,
+    HyperConnectionKind,
+    SparseAttnKind,
+    SparseCacheReplication,
 )
 
 if TYPE_CHECKING:
     from .chips import ChipSpec
     from .models import ModelProfile, ParallelLayout
 
-FusionScope = Literal["per_op", "single_layer", "layer_group", "whole_step"]
 Phase = Literal["decode", "verify", "prefill", "mixed"]
 MoEMode = Literal["masked_on_chip", "grouped_on_chip", "grouped_in_hbm", "dense_mlp"]
 ProvenanceTag = Literal["DERIVED", "ASSUMED", "MEASURED"]
@@ -77,11 +84,17 @@ __all__ = [
     "BucketScheduleEntry",
     "BucketScheduleReport",
     "CollectiveCall",
+    "DcpSpan",
     "DisaggHandoffSpec",
     "DispatchRegime",
     "EfficiencySpec",
+    "ExecutionMode",
     "FusionScope",
     "GainBasis",
+    "HostTableBreakSpec",
+    "HostTableShardAxis",
+    "HyperConnectionKind",
+    "HyperConnectionSpec",
     "LayerGroupCandidate",
     "LayerGroupSearchReport",
     "MeasurementsData",
@@ -95,8 +108,13 @@ __all__ = [
     "RegimeEntry",
     "RingPlan",
     "ScopeEstimate",
+    "SparseAttnKind",
+    "SparseAttnSpec",
+    "SparseCacheOwner",
+    "SparseCacheReplication",
     "SupportStatus",
     "WorkloadSpec",
+    "align_batch_to_dp",
     "as_mapping",
     "as_scalar_number",
     "as_sequence",
@@ -110,12 +128,257 @@ __all__ = [
     "opt_float_field",
     "opt_int_field",
     "opt_nullable_float_field",
+    "optional_mapping",
+    "parse_host_table_hbm_overrides",
     "public_calibration_path",
     "scalar_bool",
     "scalar_float",
     "scalar_int",
+    "scalar_str",
+    "validate_table_overrides_tuple",
     "workload_spec_from_mapping",
+    "workload_spec_from_serialized",
 ]
+
+
+PAIR_LENGTH = 2
+
+
+def parse_host_table_hbm_overrides(
+    raw_overrides: object, label: str = "host_table_hbm_overrides"
+) -> tuple[tuple[str, bool], ...]:
+    """Parse and validate `(table_name, hbm_resident)` override entries."""
+    if raw_overrides is None:
+        return ()
+    mapping = as_mapping(raw_overrides)
+    if mapping is not None:
+        pairs: list[tuple[str, bool]] = []
+        for table_name, raw_resident_flag in mapping.items():
+            if type(table_name) is not str or not table_name.strip():
+                msg = f"{label} keys must be non-empty strings, got {table_name!r}"
+                raise errors.MegakernelConfigError(msg)
+            pairs.append(
+                (
+                    table_name.strip(),
+                    scalar_bool(raw_resident_flag, f"{label}[{table_name!r}]"),
+                )
+            )
+        return tuple(pairs)
+    entry_sequence = as_sequence(raw_overrides)
+    if entry_sequence is not None:
+        pairs = []
+        for index, item in enumerate(entry_sequence):
+            pair = as_sequence(item)
+            if pair is None or len(pair) != PAIR_LENGTH:
+                msg = f"{label}[{index}] must be a (name, bool) pair, got {item!r}"
+                raise errors.MegakernelConfigError(msg)
+            raw_name, raw_flag = pair[0], pair[1]
+            if type(raw_name) is not str or not raw_name.strip():
+                msg = (
+                    f"{label}[{index}][0] must be a non-empty string, got {raw_name!r}"
+                )
+                raise errors.MegakernelConfigError(msg)
+            pairs.append(
+                (raw_name.strip(), scalar_bool(raw_flag, f"{label}[{index}][1]"))
+            )
+        return tuple(pairs)
+    msg = f"{label} must be a mapping or sequence of (name, bool) pairs"
+    raise errors.MegakernelConfigError(msg)
+
+
+@dataclass(frozen=True)
+class SparseCacheOwner:
+    """Shared or per-layer sparse KV or indexer cache owner geometry."""
+
+    layer: int
+    record_tokens: float = 1.0
+    record_elems: int = 0
+    elem_bytes: float | None = None
+    record_overhead_bytes: float = 0.0
+    replication: SparseCacheReplication = "per_rank"
+    users: tuple[int, ...] = ()
+    max_scan_records: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate owner geometry, element byte sizes, and replication mode."""
+        _checked_int(self.layer, "SparseCacheOwner.layer", lo=0)
+        _checked_float(
+            self.record_tokens,
+            "SparseCacheOwner.record_tokens",
+            lo=0.0,
+            strict_lo=True,
+        )
+        _checked_int(self.record_elems, "SparseCacheOwner.record_elems", lo=0)
+        if self.elem_bytes is not None:
+            _checked_float(
+                self.elem_bytes,
+                "SparseCacheOwner.elem_bytes",
+                lo=0.0,
+                strict_lo=True,
+            )
+        _checked_float(
+            self.record_overhead_bytes,
+            "SparseCacheOwner.record_overhead_bytes",
+            lo=0.0,
+        )
+        allowed_replications = get_args(SparseCacheReplication)
+        if (
+            type(self.replication) is not str
+            or self.replication not in allowed_replications
+        ):
+            msg = (
+                "SparseCacheOwner.replication must be one of "
+                f"{list(allowed_replications)}, got {self.replication!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_nonneg_int_tuple(self.users, "SparseCacheOwner.users")
+        if self.max_scan_records is not None:
+            _checked_int(
+                self.max_scan_records, "SparseCacheOwner.max_scan_records", lo=1
+            )
+
+
+@dataclass(frozen=True)
+class SparseAttnSpec:
+    """Unified sparse-attention specification across QSA, CSA, and MSA.
+
+    Covers Query-Selected Sparse Attention (`qsa`), Compressed Sparse
+    Attention (`csa`), and Multi-Scale Sparse Attention (`msa`).
+    """
+
+    kind: SparseAttnKind
+    window_tokens: int = 0
+    window_bytes_per_token: float = 0.0
+    window_layers: tuple[int, ...] = ()
+    select_tokens: int = 0
+    index_heads: int = 0
+    index_kv_heads: int = 1
+    index_dim: int = 0
+    index_compress_ratio: int = 1
+    kv_owners: tuple[SparseCacheOwner, ...] = ()
+    index_owners: tuple[SparseCacheOwner, ...] = ()
+    # Multi-Query Attention (MQA): single shared KV projection/cache tensor.
+    shared_kv_mqa: bool = False
+    kv_owner_ring_bytes_per_req: int = 0
+
+    def __post_init__(self) -> None:
+        """Validate sparse attention kind, window, indexer geometry, and owners."""
+        allowed_kinds = get_args(SparseAttnKind)
+        if type(self.kind) is not str or self.kind not in allowed_kinds:
+            msg = (
+                f"SparseAttnSpec.kind must be one of {list(allowed_kinds)}, "
+                f"got {self.kind!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(self.window_tokens, "SparseAttnSpec.window_tokens", lo=0)
+        _checked_float(
+            self.window_bytes_per_token, "SparseAttnSpec.window_bytes_per_token", lo=0.0
+        )
+        _checked_nonneg_int_tuple(self.window_layers, "SparseAttnSpec.window_layers")
+        _checked_int(self.select_tokens, "SparseAttnSpec.select_tokens", lo=0)
+        _checked_int(self.index_heads, "SparseAttnSpec.index_heads", lo=0)
+        _checked_int(self.index_kv_heads, "SparseAttnSpec.index_kv_heads", lo=1)
+        _checked_int(self.index_dim, "SparseAttnSpec.index_dim", lo=0)
+        _checked_int(
+            self.index_compress_ratio, "SparseAttnSpec.index_compress_ratio", lo=1
+        )
+        scalar_bool(self.shared_kv_mqa, "SparseAttnSpec.shared_kv_mqa")
+        _checked_int(
+            self.kv_owner_ring_bytes_per_req,
+            "SparseAttnSpec.kv_owner_ring_bytes_per_req",
+            lo=0,
+        )
+        if type(self.kv_owners) is not tuple or any(
+            type(owner) is not SparseCacheOwner for owner in self.kv_owners
+        ):
+            msg = "SparseAttnSpec.kv_owners must be a tuple of SparseCacheOwner"
+            raise errors.MegakernelConfigError(msg)
+        if type(self.index_owners) is not tuple or any(
+            type(owner) is not SparseCacheOwner for owner in self.index_owners
+        ):
+            msg = "SparseAttnSpec.index_owners must be a tuple of SparseCacheOwner"
+            raise errors.MegakernelConfigError(msg)
+
+    @property
+    def has_separate_window(self) -> bool:
+        """Return whether the sliding window is stored and priced separately."""
+        return self.window_tokens > 0 and self.window_bytes_per_token > 0
+
+
+@dataclass(frozen=True)
+class HyperConnectionSpec:
+    """Multi-stream residual hyper-connection specification.
+
+    Covers low-rank projections (`lowrank`) and Sinkhorn
+    Manifold-Constrained Hyper-Connections (`mhc`).
+    """
+
+    kind: HyperConnectionKind
+    num_streams: int = 4
+    lowrank_dim: int = 0
+    sinkhorn_iters: int = 0
+    has_final_mixer: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate hyper-connection kind, stream count, and Sinkhorn parameters."""
+        allowed_kinds = get_args(HyperConnectionKind)
+        if type(self.kind) is not str or self.kind not in allowed_kinds:
+            msg = (
+                "HyperConnectionSpec.kind must be one of "
+                f"{list(allowed_kinds)}, got {self.kind!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(self.num_streams, "HyperConnectionSpec.num_streams", lo=1)
+        _checked_int(self.lowrank_dim, "HyperConnectionSpec.lowrank_dim", lo=0)
+        _checked_int(self.sinkhorn_iters, "HyperConnectionSpec.sinkhorn_iters", lo=0)
+        scalar_bool(self.has_final_mixer, "HyperConnectionSpec.has_final_mixer")
+
+
+@dataclass(frozen=True)
+class HostTableBreakSpec:
+    """Large host-offloaded or HBM-resident embedding lookup table specification."""
+
+    name: str
+    layers: tuple[int, ...]
+    table_bytes_total: int
+    h2d_bytes_per_token: float
+    hbm_resident: bool = False
+    shard_axis: HostTableShardAxis = "tp"
+    state_bytes_per_request: int = 0
+    dense_proj_params: int = 0
+    replicated_projection: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate host-table name, layer indices, byte counts, and shard axis."""
+        if type(self.name) is not str or not self.name.strip():
+            msg = f"HostTableBreakSpec.name must be non-empty, got {self.name!r}"
+            raise errors.MegakernelConfigError(msg)
+        _checked_nonneg_int_tuple(self.layers, "HostTableBreakSpec.layers")
+        _checked_int(
+            self.table_bytes_total, "HostTableBreakSpec.table_bytes_total", lo=0
+        )
+        _checked_float(
+            self.h2d_bytes_per_token, "HostTableBreakSpec.h2d_bytes_per_token", lo=0.0
+        )
+        scalar_bool(self.hbm_resident, "HostTableBreakSpec.hbm_resident")
+        allowed_axes = get_args(HostTableShardAxis)
+        if type(self.shard_axis) is not str or self.shard_axis not in allowed_axes:
+            msg = (
+                "HostTableBreakSpec.shard_axis must be one of "
+                f"{list(allowed_axes)}, got {self.shard_axis!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(
+            self.state_bytes_per_request,
+            "HostTableBreakSpec.state_bytes_per_request",
+            lo=0,
+        )
+        _checked_int(
+            self.dense_proj_params, "HostTableBreakSpec.dense_proj_params", lo=0
+        )
+        scalar_bool(
+            self.replicated_projection, "HostTableBreakSpec.replicated_projection"
+        )
 
 
 def as_mapping(val: object) -> Mapping[str, object] | None:
@@ -235,6 +498,16 @@ def _normalize_chip_name(chip_name: str) -> str:
     """Normalize chip name aliases and megacore/tpu_ affixes to canonical form."""
     raw = chip_name.strip().lower().removeprefix("tpu_").removesuffix("_megacore")
     return CHIP_ALIASES.get(raw, raw)
+
+
+def _checked_nonneg_int_tuple(val: object, field_name: str) -> tuple[int, ...]:
+    """Validate that `val` is a strict tuple of non-negative integers."""
+    if type(val) is not tuple:
+        msg = f"{field_name} must be a tuple of non-negative ints, got {val!r}"
+        raise errors.MegakernelConfigError(msg)
+    for index, item in enumerate(val):
+        _checked_int(item, f"{field_name}[{index}]", lo=0)
+    return val
 
 
 def public_calibration_path(
@@ -589,6 +862,31 @@ class EfficiencySpec:
             )
 
 
+def validate_table_overrides_tuple(overrides: object, field_name: str) -> None:
+    """Validate `tuple[tuple[str, bool], ...]` host-table override pairs."""
+    if type(overrides) is not tuple:
+        msg = f"{field_name} must be a tuple"
+        raise errors.MegakernelConfigError(msg)
+    for index, entry in enumerate(overrides):
+        if type(entry) is not tuple or len(entry) != PAIR_LENGTH:
+            msg = f"{field_name}[{index}] must be a (str, bool) tuple, got {entry!r}"
+            raise errors.MegakernelConfigError(msg)
+        table_name, is_hbm = entry
+        if type(table_name) is not str or not table_name.strip():
+            msg = (
+                f"{field_name}[{index}][0] must be a non-empty string, "
+                f"got {table_name!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        scalar_bool(is_hbm, f"{field_name}[{index}][1]")
+
+
+def align_batch_to_dp(batch: int, dp: int) -> int:
+    """Round `batch` up to the smallest positive multiple of `dp`."""
+    dp_ranks = max(1, dp)
+    return dp_ranks * max(1, (batch + dp_ranks - 1) // dp_ranks)
+
+
 @dataclass(frozen=True)
 class WorkloadSpec:
     """Serving request geometry, VMEM budget, and multi-buffering configuration."""
@@ -636,6 +934,32 @@ class WorkloadSpec:
     # True when the caller explicitly fixed moe_mode rather than leaving it unpinned.
     moe_mode_explicit: bool = False
     latent_proj_tp: int = 0
+    # Optional explicit step execution override (`None` inherits `layout_execution`).
+    execution: ExecutionMode | None = None
+    # Optional explicit per-table HBM overrides (`None` inherits layout overrides;
+    # `()` explicitly clears layout overrides).
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None = None
+    # Layout-level execution default set by `with_layout`.
+    layout_execution: ExecutionMode = "full"
+    # Layout-level host-table HBM defaults set by `with_layout`.
+    layout_host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
+
+    @property
+    def effective_execution(self) -> ExecutionMode:
+        """Return explicit user execution override if set, else layout default."""
+        return self.execution if self.execution is not None else self.layout_execution
+
+    @property
+    def effective_host_table_hbm_overrides(self) -> tuple[tuple[str, bool], ...]:
+        """Return effective host-table HBM overrides merged over layout defaults."""
+        if self.host_table_hbm_overrides is None:
+            return self.layout_host_table_hbm_overrides
+        if not self.host_table_hbm_overrides:
+            return ()
+        merged = dict(self.layout_host_table_hbm_overrides)
+        merged.update(self.host_table_hbm_overrides)
+        return tuple(merged.items())
 
     def _validate_literals_and_bools(self) -> None:
         """Enforce exact string literals and strict boolean flags."""
@@ -644,12 +968,23 @@ class WorkloadSpec:
             ("moe_mode", get_args(MoEMode)),
             ("objective", get_args(ObjectiveMode)),
             ("dispatch_regime", get_args(DispatchRegime)),
+            ("layout_execution", get_args(ExecutionMode)),
         )
         for name, allowed in literal_checks:
             val = getattr(self, name)
             if type(val) is not str or val not in allowed:
                 msg = f"WorkloadSpec.{name} must be one of {list(allowed)}, got {val!r}"
                 raise errors.MegakernelConfigError(msg)
+        allowed_execution_modes = get_args(ExecutionMode)
+        if self.execution is not None and (
+            type(self.execution) is not str
+            or self.execution not in allowed_execution_modes
+        ):
+            msg = (
+                "WorkloadSpec.execution must be one of "
+                f"{list(allowed_execution_modes)}, got {self.execution!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
         for name in (
             "vmem_alias",
             "vmem_fit_headroom",
@@ -658,11 +993,29 @@ class WorkloadSpec:
             "moe_mode_explicit",
         ):
             scalar_bool(getattr(self, name), f"WorkloadSpec.{name}")
+        if self.host_table_hbm_overrides is not None:
+            validate_table_overrides_tuple(
+                self.host_table_hbm_overrides, "WorkloadSpec.host_table_hbm_overrides"
+            )
+        validate_table_overrides_tuple(
+            self.layout_host_table_hbm_overrides,
+            "WorkloadSpec.layout_host_table_hbm_overrides",
+        )
 
     def __post_init__(self) -> None:
         """Enforce single-field literal, bool, integer, and finite float invariants."""
         self._validate_literals_and_bools()
-        pos_ints = ("batch", "tp", "pp", "dp", "ep", "kv_split", "dcp", "pcp")
+        pos_ints = (
+            "batch",
+            "tp",
+            "pp",
+            "dp",
+            "ep",
+            "kv_split",
+            "dcp",
+            "pcp",
+            "kv_page_size",
+        )
         nonneg_ints = (
             "isl",
             "osl",
@@ -710,6 +1063,39 @@ class WorkloadSpec:
                 _checked_float(
                     val, f"WorkloadSpec.{name}", lo=lo, hi=hi, strict_lo=strict_lo
                 )
+
+    def with_layout(
+        self,
+        layout: ParallelLayout | ParallelismRecommendation,
+        *,
+        align_batch: bool = False,
+    ) -> WorkloadSpec:
+        """Return a copy with layout parallelism and execution defaults applied."""
+        compatible_kv_split = (
+            self.kv_split if layout.tp % max(1, self.kv_split) == 0 else 1
+        )
+        preserved_spec_tokens = (
+            self.spec_tokens or layout.spec_tokens
+            if self.phase in ("verify", "mixed")
+            else self.spec_tokens
+        )
+        return replace(
+            self,
+            batch=(
+                align_batch_to_dp(self.batch, layout.dp) if align_batch else self.batch
+            ),
+            spec_tokens=preserved_spec_tokens,
+            tp=layout.tp,
+            ep=layout.ep,
+            dp=layout.dp,
+            pp=layout.pp,
+            kv_split=compatible_kv_split,
+            dcp=layout.dcp,
+            pcp=layout.pcp,
+            layer_groups=layout.layer_groups,
+            layout_execution=layout.execution,
+            layout_host_table_hbm_overrides=layout.host_table_hbm_overrides,
+        )
 
 
 @dataclass(frozen=True)
@@ -909,6 +1295,9 @@ class ParallelismRecommendation:
     pcp: int = 1
     source: str = ""
     layer_groups: tuple[int, ...] = ()
+    execution: ExecutionMode = "full"
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
+    spec_tokens: int = 0
 
     def label(self) -> str:
         """Return the layout as `TP8 x EP8 x DCP4`, omitting degree-1 axes."""
@@ -1154,6 +1543,40 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
             f"WorkloadSpec.tiles must be None or Tiles, got {type(raw_tiles).__name__}"
         )
         raise errors.MegakernelConfigError(msg)
+    raw_execution_mode = payload.get("execution")
+    execution = (
+        cast(
+            "ExecutionMode",
+            opt_enum_field(payload, "execution", "full", get_args(ExecutionMode)),
+        )
+        if raw_execution_mode is not None
+        else defaults.execution
+    )
+    layout_execution = cast(
+        "ExecutionMode",
+        opt_enum_field(
+            payload,
+            "layout_execution",
+            defaults.layout_execution,
+            get_args(ExecutionMode),
+        ),
+    )
+    raw_host_table_overrides = payload.get("host_table_hbm_overrides")
+    host_table_hbm_overrides = (
+        parse_host_table_hbm_overrides(
+            raw_host_table_overrides, "host_table_hbm_overrides"
+        )
+        if raw_host_table_overrides is not None
+        else defaults.host_table_hbm_overrides
+    )
+    raw_layout_table_overrides = payload.get("layout_host_table_hbm_overrides")
+    layout_host_table_hbm_overrides = (
+        parse_host_table_hbm_overrides(
+            raw_layout_table_overrides, "layout_host_table_hbm_overrides"
+        )
+        if raw_layout_table_overrides is not None
+        else defaults.layout_host_table_hbm_overrides
+    )
     return WorkloadSpec(
         phase=phase,
         batch=opt_int_field(payload, "batch", defaults.batch),
@@ -1233,5 +1656,30 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
         ),
         latent_proj_tp=opt_int_field(
             payload, "latent_proj_tp", defaults.latent_proj_tp
+        ),
+        execution=execution,
+        host_table_hbm_overrides=host_table_hbm_overrides,
+        layout_execution=layout_execution,
+        layout_host_table_hbm_overrides=layout_host_table_hbm_overrides,
+        kv_page_size=opt_int_field(payload, "kv_page_size", defaults.kv_page_size),
+    )
+
+
+def workload_spec_from_serialized(payload: Mapping[str, object]) -> WorkloadSpec:
+    """Parse a regime workload serialized with effective values plus layout values.
+
+    A field equal to its recorded layout value is treated as inherited and follows
+    any layout applied later, so an explicit value equal to the layout cannot be
+    told apart. Partial mappings without the layout fields, such as request
+    bodies, go through `workload_spec_from_mapping`.
+    """
+    spec = workload_spec_from_mapping(payload)
+    return replace(
+        spec,
+        execution=None if spec.execution == spec.layout_execution else spec.execution,
+        host_table_hbm_overrides=(
+            None
+            if spec.host_table_hbm_overrides == spec.layout_host_table_hbm_overrides
+            else spec.host_table_hbm_overrides
         ),
     )

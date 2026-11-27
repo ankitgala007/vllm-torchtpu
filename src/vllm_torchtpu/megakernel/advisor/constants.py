@@ -36,6 +36,8 @@ class UnsupportedChipError(errors.MegakernelConfigError, ValueError):
 
 # Served v7x launch recipes reserve 8% HBM for non-KV runtime allocations.
 HBM_UTILIZATION_CAP: float = 0.92
+# Nominal PCIe Gen5 x16 unidirectional host-to-device bandwidth (16 * 4 GB/s).
+DEFAULT_PCIE_H2D_BW_BYTES_PER_S: float = 64.0e9
 DEFAULT_COLLECTIVE_LATENCY_US_BRACKET: tuple[float, float] = (1.0, 5.0)
 CALIBRATION_DIR = Path(__file__).resolve().parent / "data" / "calibration"
 PRESETS_DIR = Path(__file__).resolve().parent / "data" / "presets"
@@ -55,10 +57,32 @@ DTYPE_BYTES: Mapping[str, float] = {
     "fp8_e5m2": 1.0,
     "int8": 1.0,
     "int4": 0.5,
+    "int4_per_token_head": 0.5,
+    # `_nc` denotes norm-corrected 4-bit TurboQuant keys (layers/core/turboquant.py).
+    "turboquant_4bit_nc": 0.5,
     "nvfp4": 0.5625,
     "mxfp4": 0.53125,
     "fp4": 0.5625,
 }
+KV_ONLY_DTYPES: frozenset[str] = frozenset(
+    {"int4_per_token_head", "turboquant_4bit_nc"}
+)
+KV_DTYPE_ALIASES: Mapping[str, str] = {
+    "auto": "bf16",
+    "bfloat16": "bf16",
+    "float16": "fp16",
+    "float32": "fp32",
+    "fp8_e4m3": "fp8",
+    "fp8_e4m3fn": "fp8",
+}
+
+
+def canonical_kv_dtype(kv_dtype: str) -> str:
+    """Return the canonical normalized KV cache dtype identifier."""
+    normalized = kv_dtype.strip().lower()
+    return KV_DTYPE_ALIASES.get(normalized, normalized)
+
+
 EFFICIENCY_BRACKETS: Mapping[str, tuple[float, float]] = {
     "eta_hbm": (0.70, 0.90),
     "eta_dense": (0.60, 0.85),
@@ -102,6 +126,10 @@ SHARED_DEFAULT_CHIP_SOURCES: Mapping[str, str] = {
     ),
     "dcn_bw_gbps": "ASSUMED: 100 Gbps/chip nominal host DCN egress prior",
     "dcn_bw_gbps_bracket": "ASSUMED: [50.0, 200.0] Gbps/chip host DCN prior",
+    "pcie_h2d_bw_bytes_per_s": (
+        "ASSUMED: PCIe Gen5 x16 unidirectional host-to-device bandwidth "
+        "64 GB/s (bracket 32-64 GB/s)"
+    ),
 }
 SCALING_BOOK_VECTOR_URL = (
     "ASSUMED: pre-v7x baseline from How To Scale Your Model, TPU chapter "
@@ -140,6 +168,7 @@ MULTIMODAL_KEYS: tuple[str, ...] = ("vision_config",)
 VALID_LAYER_TOKENS: frozenset[str] = frozenset(
     {
         "attention",
+        "csa",
         "dense_mlp",
         "dsa",
         "dsa_attention",
@@ -147,6 +176,7 @@ VALID_LAYER_TOKENS: frozenset[str] = frozenset(
         "gated_deltanet",
         "gdn",
         "gqa",
+        "indexed_attention",
         "kda",
         "kda_attention",
         "linear_attention",
@@ -154,18 +184,53 @@ VALID_LAYER_TOKENS: frozenset[str] = frozenset(
         "mla_attention",
         "mlp",
         "moe",
+        "msa",
+        "qsa",
     }
 )
 KDA_MODEL_TYPES: frozenset[str] = frozenset({"kimi_linear"})
+# Checkpoint/serving configs storing FP32 recurrent state (see
+# gdn_pool_layout.DEFAULT_POOLED_GDN_SSM_STATE_DTYPE = "torch.float32" for
+# pooled GDN/KDA architectures).
+FP32_RECURRENT_STATE_MODEL_TYPES: frozenset[str] = KDA_MODEL_TYPES | frozenset(
+    {"qwen4_exp"}
+)
 SUPPORTED_ONCHIP_FAMILIES: frozenset[str] = frozenset(
-    {"gqa", "mla", "dsa", "gdn", "kda", "dense_mlp", "moe"}
+    {
+        "gqa",
+        "mla",
+        "dsa",
+        "qsa",
+        "csa",
+        "msa",
+        "gdn",
+        "kda",
+        "dense_mlp",
+        "moe",
+        "hyper_connection",
+        "mhc",
+    }
 )
 # Layer families that megakernel/core ships a module package for.
 CORE_MODULE_FAMILIES: frozenset[str] = frozenset({"gqa", "gdn", "moe"})
 # Weight dtypes the megakernel/core kernels read.
 CORE_SUPPORTED_DTYPES: frozenset[str] = frozenset({"fp8", "bf16"})
 # Entries of `ModelProfile.layer_families` that describe stack structure.
-STRUCTURAL_LAYER_TAGS: frozenset[str] = frozenset({"dense_prefix_moe"})
+STRUCTURAL_LAYER_TAGS: frozenset[str] = frozenset({"dense_prefix_moe", "fusion_break"})
+
+# Sparse attention variants:
+# - qsa: Query-Selected Sparse Attention
+# - csa: Compressed Sparse Attention
+# - msa: Multi-Scale Sparse Attention
+SparseAttnKind = Literal["qsa", "csa", "msa"]
+SparseCacheReplication = Literal["kv_head_group", "per_rank", "tp_sharded"]
+# Hyper-connection variants: lowrank or Manifold-Constrained Hyper-Connections (mhc).
+HyperConnectionKind = Literal["lowrank", "mhc"]
+HostTableShardAxis = Literal["tp", "dp_local", "tp_dp_local"]
+DcpSpan = Literal["kv_heads", "tp_group"]
+# Execution modes: full decoder pass (`full`) or Chunked Encoder-Decoder (`ced`).
+ExecutionMode = Literal["full", "ced"]
+FusionScope = Literal["per_op", "single_layer", "layer_group", "whole_step"]
 
 
 CORE_DEFAULT_TILES: core_exec_spec.Tiles = core_exec_spec.Tiles()
@@ -242,10 +307,13 @@ DOUBLE_BUFFER_SLOTS = 2
 GROUPED_MOE_MODES: frozenset[str] = frozenset({"grouped_on_chip"})
 ARENA_ALIGN_RESERVE_BYTES = 2 << 20
 ATTN_TILE_TOKENS = 128
+# Speculative verify rows per sparse-KV gather block (8-row TPU sublane height).
+MSA_VERIFY_BLOCK_TOKENS = 8
 GDN_STREAMED_HEADS_CAP = 8
 DENSE_FFN_TILE_CAP = 1024
 BF16_BYTES = 2
 FP32_BYTES = 4
+INT32_BYTES = 4
 LSE_SCALARS_PER_HEAD = 1
 SUBCHANNEL_BLOCK_K_THRESHOLD = 512
 SUBCHANNEL_VPU_OPS_PER_BLOCK = 2.0
@@ -328,6 +396,8 @@ DECODER_COVERAGE_STATEMENT: str = (
     "decoder layer stack; excludes embedding, LM head, sampling, "
     "draft heads and modality towers"
 )
+# Phases in which decode tokens attend over a KV cache sharded across DCP ranks.
+DCP_ELIGIBLE_PHASES: tuple[str, ...] = ("decode", "verify", "mixed")
 # Fused scopes that execute across stacked layers in one kernel call.
 MULTI_LAYER_FUSED_SCOPES: tuple[str, ...] = ("layer_group", "whole_step")
 EQUAL_SPLIT_GROUP_COUNTS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
@@ -396,3 +466,33 @@ PHASE_SORT_ORDER: Mapping[str, int] = {
     "mixed": 2,
     "prefill": 3,
 }
+
+# One FP32 scale word per token of the 4-bit index record (4 B per token).
+INT4_INDEX_SCALE_OVERHEAD_BYTES: int = 4
+# 8 FP32 scale rows * 128 lanes / 128 tokens per page -> 32 B/stored token.
+# Each local KV head uses 2 FP32 scale rows (K and V), fitting up to 4 heads.
+INT4_SCALE_PAGE_BYTES_PER_TOK: int = 32
+INT4_SCALE_PAGE_MAX_KV_HEADS: int = 4
+# Packed 4-bit TurboQuant page geometry (layers/core/turboquant.py:TQLayout):
+# 3 BF16 metadata scalars (value scale, value zero, key norm) per token slot.
+TURBOQUANT_HEADER_BYTES: int = 3 * BF16_BYTES
+# Bytes per TPU vector register row (`_WORD_SIZE`).
+TURBOQUANT_WORD_BYTES: int = 128
+# Sublane tile height in 128-byte words (`_SUBLANE_WORDS` for `T(8, 128)`).
+TURBOQUANT_SUBLANE_WORDS: int = 8
+# Default KV page size in tokens for 4-bit TurboQuant caches.
+TURBOQUANT_DEFAULT_PAGE_SIZE: int = 64
+# Minimum power-of-two head_dim (`TQLayout.__post_init__` requires >= `_WORD_SIZE`).
+TURBOQUANT_MIN_HEAD_DIM: int = 128
+# Valid page sizes for MSE 4-bit keys (`TQLayout.supported_page_sizes`).
+TURBOQUANT_SUPPORTED_PAGE_SIZES: tuple[int, ...] = (16, 64)
+# 2 axes * (sum-reduce + eps add + normalize div) = 6 ops per S*S entry/iter
+# (kernels/deepseek_v4/mhc/utils.py).
+SINKHORN_VECTOR_OPS_PER_ENTRY_ITERATION: int = 6
+# Pre-layer and post-layer dynamic scalar projection terms per stream alongside the
+# M*M stream mixer (models/vllm/deepseek_v4/model.py: mix_hc = (2 + M) * M).
+MHC_DYNAMIC_PROJ_TERMS: int = 2
+# OCP MXFP4 checkpoint scale group width (layers/core/quantization.py:MXFP4_BLOCK_SIZE).
+MXFP4_BLOCK_K: int = 32
+# INT8 quantization block size per 1-byte scale in Engram host tables (+1/32 B/elem).
+ENGRAM_SCALE_BLOCK_SIZE: int = 32

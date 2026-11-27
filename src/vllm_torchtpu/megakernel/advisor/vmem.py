@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import pairwise
 from math import ceil, gcd, log2
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 from ..core import errors
 from .constants import (
     ARENA_ALIGN_RESERVE_BYTES,
+    ATTN_TILE_TOKENS,
     BF16_BYTES,
     CHIP_KIND_MAP,
     CORE_LIMITS,
@@ -36,18 +38,26 @@ from .constants import (
     FP32_BYTES,
     FUSED_ELIGIBLE_PHASES,
     GROUPED_MOE_MODES,
+    KV_ONLY_DTYPES,
     MIN_VMEM_MIB,
     MULTI_LAYER_FUSED_SCOPES,
     STRUCTURAL_LAYER_TAGS,
     SUBLAYER_BOUNDARIES_PER_LAYER,
     SUPPORTED_ONCHIP_FAMILIES,
+    TURBOQUANT_MIN_HEAD_DIM,
+    TURBOQUANT_SUPPORTED_PAGE_SIZES,
     VALID_DMA_BUFFERS,
     WORD_ALIGN_BYTES,
+    DcpSpan,
+    canonical_kv_dtype,
 )
 from .models import has_dsa_profile
 from .specs import (
     FusionScope,
+    HostTableBreakSpec,
     RingPlan,
+    SparseAttnSpec,
+    SparseCacheOwner,
     SupportStatus,
     WorkloadSpec,
     default_double_buffer_ring_plan,
@@ -116,6 +126,13 @@ def effective_tp(workload: WorkloadSpec) -> int:
 def effective_pcp(workload: WorkloadSpec) -> int:
     """Return active PCP ranks (`workload.pcp` in prefill/mixed, else 1)."""
     return max(1, workload.pcp) if workload.phase in ("prefill", "mixed") else 1
+
+
+def effective_residual_streams(profile: ModelProfile) -> int:
+    """Return active residual stream count from `hyper_connection` or `profile`."""
+    if profile.hyper_connection is not None:
+        return max(1, profile.hyper_connection.num_streams)
+    return max(1, profile.residual_streams)
 
 
 def fit_vmem_budget_bytes(
@@ -211,6 +228,201 @@ def dsa_query_gather_dim(profile: ModelProfile) -> int:
     return profile.head_dim
 
 
+def wide_dcp_kv_heads_per_rank(
+    num_kv_heads: int, tp: int, dcp: int, dcp_span: str = "kv_heads"
+) -> int:
+    """Return local KV head groups stored per rank under standard or Wide-DCP.
+
+    Under `dcp_span="tp_group"`, when `tp > num_kv_heads`, each KV head is
+    replicated `kv_head_replicas = max(1, tp // num_kv_heads)` times across TP
+    ranks before DCP shards sequences across replicas, giving
+    `dcp_kv_heads = max(1, dcp // kv_head_replicas)` locally cached heads (with
+    fractional ratios rounded via `ceil(num_kv_heads * dcp / tp)`).
+    """
+    if num_kv_heads <= 0:
+        return 0
+    effective_tp_ranks = max(1, tp)
+    effective_dcp_ranks = max(1, dcp)
+    if dcp_span == "tp_group":
+        return min(
+            num_kv_heads,
+            max(1, ceil(num_kv_heads * effective_dcp_ranks / effective_tp_ranks)),
+        )
+    kv_split_tp = min(effective_dcp_ranks, effective_tp_ranks)
+    return max(1, ceil(num_kv_heads / max(1, effective_tp_ranks // kv_split_tp)))
+
+
+def local_sparse_index_heads(
+    sparse_attn: SparseAttnSpec, effective_tp_ranks: int
+) -> int:
+    """Return local sparse-indexer head count per rank for `sparse_attn`."""
+    if sparse_attn.kind == "qsa":
+        return sparse_attn.index_heads
+    return ceil(sparse_attn.index_heads / max(1, effective_tp_ranks))
+
+
+def synthesize_homogeneous_owners(
+    sparse_attn: SparseAttnSpec, profile: ModelProfile, num_attn_layers: int
+) -> tuple[tuple[SparseCacheOwner, ...], tuple[SparseCacheOwner, ...]]:
+    """Return `(kv_owners, index_owners)` for explicit or homogeneous QSA/MSA specs."""
+    has_active_indexer = sparse_attn.index_heads > 0 and sparse_attn.index_dim > 0
+    if sparse_attn.kv_owners or sparse_attn.index_owners:
+        return (
+            sparse_attn.kv_owners,
+            sparse_attn.index_owners if has_active_indexer else (),
+        )
+    if sparse_attn.kind not in ("qsa", "msa"):
+        return (), ()
+    # Homogeneous MSA caches store 128-token blocks aligned to HBM cachelines.
+    kv_rec_tokens = float(ATTN_TILE_TOKENS) if sparse_attn.kind == "msa" else 1.0
+    kv_rec_elems = (
+        (ATTN_TILE_TOKENS if sparse_attn.kind == "msa" else 1) * 2 * profile.head_dim
+    )
+    kv_owners = tuple(
+        SparseCacheOwner(
+            layer_idx,
+            kv_rec_tokens,
+            kv_rec_elems,
+            None,
+            0.0,
+            "kv_head_group",
+            (layer_idx,),
+        )
+        for layer_idx in range(num_attn_layers)
+    )
+    if not has_active_indexer:
+        return kv_owners, ()
+    ratio = (
+        float(max(1, sparse_attn.index_compress_ratio))
+        if sparse_attn.kind == "qsa"
+        else 1.0
+    )
+    record_elem_bytes = float(FP32_BYTES) if sparse_attn.kind == "qsa" else None
+    index_owners = tuple(
+        SparseCacheOwner(
+            layer_idx,
+            ratio,
+            sparse_attn.index_kv_heads * sparse_attn.index_dim,
+            record_elem_bytes,
+            0.0,
+            "per_rank",
+            (layer_idx,),
+        )
+        for layer_idx in range(num_attn_layers)
+    )
+    return kv_owners, index_owners
+
+
+def effective_host_table_hbm_resident(
+    table: HostTableBreakSpec, workload: WorkloadSpec
+) -> bool:
+    """Return whether `table` is HBM-resident after applying workload overrides."""
+    for name, is_hbm in workload.effective_host_table_hbm_overrides:
+        if name == table.name:
+            return is_hbm
+    return table.hbm_resident
+
+
+def active_fusion_break_layers(
+    profile: ModelProfile, workload: WorkloadSpec
+) -> tuple[int, ...]:
+    """Return sorted 0-based layer indices that force fusion-break boundaries."""
+    breaks: set[int] = set()
+    for table in profile.host_tables:
+        if not effective_host_table_hbm_resident(table, workload):
+            for layer_idx in table.layers:
+                if 0 < layer_idx < profile.num_layers:
+                    breaks.add(layer_idx)
+    if (
+        workload.effective_execution == "ced"
+        and profile.ced_boundary > 0
+        and workload.phase in ("prefill", "mixed")
+        and 0 < profile.ced_boundary < profile.num_layers
+    ):
+        breaks.add(profile.ced_boundary)
+    return tuple(sorted(breaks))
+
+
+def fusion_break_layer_groups(
+    num_layers: int, break_layers: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Partition `num_layers` at sorted `break_layers` into contiguous group sizes."""
+    if not break_layers or num_layers <= 1:
+        return ()
+    valid_cuts = sorted(
+        {layer_idx for layer_idx in break_layers if 0 < layer_idx < num_layers}
+    )
+    if not valid_cuts:
+        return ()
+    bounds = (0, *valid_cuts, num_layers)
+    return tuple(high_bound - low_bound for low_bound, high_bound in pairwise(bounds))
+
+
+def layer_groups_cross_fusion_breaks(
+    layer_groups: tuple[int, ...], break_layers: tuple[int, ...]
+) -> bool:
+    """Return whether any contiguous layer group spans across a fusion break."""
+    if not layer_groups or not break_layers:
+        return False
+    cursor = 0
+    for size in layer_groups:
+        next_cursor = cursor + size
+        if any(cursor < break_layer < next_cursor for break_layer in break_layers):
+            return True
+        cursor = next_cursor
+    return False
+
+
+def active_layer_groups(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    break_layers: tuple[int, ...] | None = None,
+) -> tuple[tuple[int, ...], bool]:
+    """Return `(layer_groups, is_explicit_or_break)` for break checks and layout."""
+    if workload.layer_groups:
+        return workload.layer_groups, True
+    pipeline_stages = max(1, workload.pp)
+    layers_local = ceil(profile.num_layers / pipeline_stages)
+    if pipeline_stages > 1 or 0 < workload.segment_layers < layers_local:
+        stage_sizes: list[int] = []
+        remaining_layers = profile.num_layers
+        while remaining_layers > 0:
+            stage_size = min(layers_local, remaining_layers)
+            stage_sizes.append(stage_size)
+            remaining_layers -= stage_size
+        if 0 < workload.segment_layers < layers_local:
+            segment_sizes: list[int] = []
+            for stage_size in stage_sizes:
+                stage_remaining = stage_size
+                while stage_remaining > 0:
+                    segment_size = min(workload.segment_layers, stage_remaining)
+                    segment_sizes.append(segment_size)
+                    stage_remaining -= segment_size
+            return tuple(segment_sizes), False
+        return tuple(stage_sizes), False
+    breaks = (
+        active_fusion_break_layers(profile, workload)
+        if break_layers is None
+        else break_layers
+    )
+    break_groups = fusion_break_layer_groups(profile.num_layers, breaks)
+    return break_groups, bool(break_groups)
+
+
+def _dcp_divides_mesh(
+    profile: ModelProfile, effective_tp_ranks: int, dcp: int, pcp: int
+) -> bool:
+    """Return whether `dcp` satisfies the profile's `dcp_span` divisibility rule."""
+    if profile.dcp_span == "tp_group":
+        if effective_tp_ranks % dcp != 0:
+            return False
+        if profile.num_kv_heads > 0:
+            replicas = max(1, effective_tp_ranks // profile.num_kv_heads)
+            return replicas % dcp == 0 or dcp % replicas == 0
+        return True
+    return (effective_tp_ranks * pcp) % dcp == 0
+
+
 def _attention_vmem_bytes(
     profile: ModelProfile, tp_ranks: int, dcp: int, kv_split: int
 ) -> tuple[int, int]:
@@ -230,12 +442,29 @@ def _attention_vmem_bytes(
             profile.q_lora_rank + profile.kv_lora_rank + profile.qk_rope_head_dim
         ) + 6 * (local_attn_heads * profile.head_dim)
     else:
-        local_kv_heads = max(
-            1, ceil(profile.num_kv_heads / max(1, tp_ranks // kv_split))
+        local_kv_heads = wide_dcp_kv_heads_per_rank(
+            profile.num_kv_heads, tp_ranks, max(1, kv_split, dcp), profile.dcp_span
         )
         attn_bytes = 2 * (
             2 * local_attn_heads + 2 * local_kv_heads
         ) * profile.head_dim + (4 * local_attn_heads * profile.head_dim)
+    if profile.o_lora_rank > 0:
+        local_o_rank = max(1, ceil(profile.o_groups * profile.o_lora_rank / tp_ranks))
+        attn_bytes += local_o_rank * BF16_BYTES
+    if profile.sparse_attn is not None:
+        sparse_attn = profile.sparse_attn
+        kv_owners, index_owners = synthesize_homogeneous_owners(
+            sparse_attn, profile, profile.num_attention_layers
+        )
+        if index_owners:
+            local_index_heads = local_sparse_index_heads(sparse_attn, tp_ranks)
+            attn_bytes += local_index_heads * sparse_attn.index_dim * BF16_BYTES
+        if sparse_attn.select_tokens > 0 and kv_owners:
+            attn_bytes += WORD_ALIGN_BYTES * ceil(sparse_attn.select_tokens / kv_split)
+    normalized_kv_dtype = canonical_kv_dtype(profile.kv_dtype)
+    if normalized_kv_dtype in KV_ONLY_DTYPES:
+        # Two FP32 staging vectors (K and V) per token for dequant and rotation.
+        attn_bytes += 2 * profile.head_dim * FP32_BYTES
     if has_dsa:
         query_gather_dim = dsa_query_gather_dim(profile)
         attn_bytes += (
@@ -301,11 +530,24 @@ def compute_per_token_vmem_bytes(
     dcp = max(1, workload.dcp)
     kv_split = max(1, workload.kv_split, workload.dcp)
     attn_bytes, shared_spine = _attention_vmem_bytes(profile, tp_ranks, dcp, kv_split)
-    streams = max(1, profile.residual_streams)
+    hyper_connection = profile.hyper_connection
+    streams = effective_residual_streams(profile)
+    hyper_connection_scratch_bytes = (
+        (
+            # Two BF16 low-rank dynamic pre/post projection buffers per token.
+            2 * hyper_connection.lowrank_dim * BF16_BYTES
+            if hyper_connection.kind == "lowrank"
+            # Four FP32 (streams, streams) double-buffered Sinkhorn scratch tiles.
+            else 4 * streams * streams * FP32_BYTES
+        )
+        if hyper_connection is not None
+        else 0
+    )
     residual_bytes = (
         (4 * streams + 2) * profile.hidden_size
         + (6 * profile.hidden_size if tp_ranks > 1 else 0)
         + shared_spine
+        + hyper_connection_scratch_bytes
     )
     if profile.num_linear_layers > 0 and profile.linear_value_heads > 0:
         local_key_heads = max(1, ceil(profile.linear_key_heads / tp_ranks))
@@ -363,6 +605,7 @@ def _scalar_range_issues(
         profile.hidden_size,
         profile.num_attention_heads,
         profile.head_dim,
+        profile.o_groups,
         workload.batch,
         workload.tp,
         workload.pp,
@@ -385,8 +628,11 @@ def _scalar_range_issues(
         workload.microbatches,
         workload.segment_layers,
         profile.q_lora_rank,
+        profile.o_lora_rank,
         profile.qk_rope_head_dim,
         profile.qk_nope_head_dim,
+        profile.expert_weight_block_k,
+        profile.ced_boundary,
         workload.max_rows_per_call,
         workload.latent_proj_tp,
     )
@@ -438,11 +684,11 @@ def _scalar_range_issues(
     return issues
 
 
-def _coupling_and_layer_issues(
+def _workload_coupling_issues(
     profile: ModelProfile,
     workload: WorkloadSpec,
 ) -> list[tuple[str, str]]:
-    """Collect batch coupling, parallel shorthand, layer group, and dtype errors."""
+    """Collect batch, kv_split, verify row-limit, and shorthand coupling errors."""
     issues: list[tuple[str, str]] = []
     if workload.batch < workload.dp or workload.batch % workload.dp != 0:
         issues.append(
@@ -482,16 +728,31 @@ def _coupling_and_layer_issues(
                 "tp=1 shorthand with dcp > 1 is invalid when pcp > 1",
             )
         )
-    all_dtypes = (
-        profile.kv_dtype.lower(),
-        profile.weight_dtype.lower(),
-        (profile.expert_dtype or profile.weight_dtype).lower(),
-        profile.state_dtype.lower(),
-        *((profile.act_dtype.lower(),) if profile.act_dtype else ()),
+    return issues
+
+
+def _layer_and_dtype_issues(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+) -> list[tuple[str, str]]:
+    """Collect layer-partition, dtype, KV page-size, and MLA KV errors."""
+    issues: list[tuple[str, str]] = []
+    kv_dtype = canonical_kv_dtype(profile.kv_dtype)
+    non_kv_dtypes = tuple(
+        dtype_name.lower()
+        for dtype_name in (
+            profile.weight_dtype,
+            profile.expert_dtype or profile.weight_dtype,
+            profile.state_dtype,
+            *((profile.act_dtype,) if profile.act_dtype else ()),
+            *((profile.expert_act_dtype,) if profile.expert_act_dtype else ()),
+        )
     )
     layers_bad = (
         profile.num_attention_layers + profile.num_linear_layers > profile.num_layers
         or profile.num_moe_layers > profile.num_layers
+        or (profile.num_layers > 0 and profile.ced_boundary >= profile.num_layers)
+        or profile.dcp_span not in get_args(DcpSpan)
         or (
             bool(workload.layer_groups)
             and (
@@ -500,11 +761,86 @@ def _coupling_and_layer_issues(
             )
         )
     )
-    if any(dt not in DTYPE_BYTES for dt in all_dtypes) or layers_bad:
+    invalid_dtypes = kv_dtype not in DTYPE_BYTES or any(
+        dtype_name not in DTYPE_BYTES or dtype_name in KV_ONLY_DTYPES
+        for dtype_name in non_kv_dtypes
+    )
+    if invalid_dtypes or layers_bad:
         issues.append(
             ("invalid_layers_or_dtype", "Invalid parallelism, layers, or dtype")
         )
+    if (
+        kv_dtype == "turboquant_4bit_nc"
+        and workload.kv_page_size not in TURBOQUANT_SUPPORTED_PAGE_SIZES
+    ):
+        issues.append(
+            (
+                "unsupported_kv_page_size",
+                "kv_dtype='turboquant_4bit_nc' requires kv_page_size in "
+                f"{TURBOQUANT_SUPPORTED_PAGE_SIZES}, got {workload.kv_page_size}",
+            )
+        )
+    if kv_dtype == "turboquant_4bit_nc" and (
+        profile.head_dim < TURBOQUANT_MIN_HEAD_DIM
+        or (profile.head_dim & (profile.head_dim - 1)) != 0
+    ):
+        issues.append(
+            (
+                "unsupported_kv_head_dim",
+                "kv_dtype='turboquant_4bit_nc' requires power-of-two "
+                f"head_dim >= {TURBOQUANT_MIN_HEAD_DIM}, got {profile.head_dim}",
+            )
+        )
+    if kv_dtype in KV_ONLY_DTYPES and profile.kv_lora_rank > 0:
+        issues.append(
+            (
+                "unsupported_mla_kv_dtype",
+                f"kv_dtype='{kv_dtype}' does not support MLA "
+                f"(kv_lora_rank={profile.kv_lora_rank})",
+            )
+        )
     return issues
+
+
+def _execution_and_host_table_issues(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+) -> list[tuple[str, str]]:
+    """Collect CED execution compatibility and host-table override name errors."""
+    issues: list[tuple[str, str]] = []
+    if workload.effective_execution == "ced" and effective_pcp(workload) > 1:
+        issues.append(
+            (
+                "ced_incompatible_with_pcp",
+                "execution='ced' does not support pcp > 1",
+            )
+        )
+    known_tables = {table.name for table in profile.host_tables}
+    unknown_tables = [
+        name
+        for name, _ in workload.effective_host_table_hbm_overrides
+        if name not in known_tables
+    ]
+    if unknown_tables:
+        issues.append(
+            (
+                "unknown_host_table",
+                f"Unknown host table override(s): {', '.join(unknown_tables)}",
+            )
+        )
+    return issues
+
+
+def _coupling_and_layer_issues(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+) -> list[tuple[str, str]]:
+    """Collect batch coupling, parallel shorthand, layer group, and dtype errors."""
+    return [
+        *_workload_coupling_issues(profile, workload),
+        *_layer_and_dtype_issues(profile, workload),
+        *_execution_and_host_table_issues(profile, workload),
+    ]
 
 
 def _scalar_and_coupling_issues(
@@ -582,8 +918,14 @@ def _mesh_issue_pairs(
     pcp_ranks = effective_pcp(workload)
     pairs = _topology_issue_pairs(tp_ranks, workload, chip_spec)
     pairs.extend(_head_issue_pairs(profile, workload, tp_ranks))
-    if (tp_ranks * pcp_ranks) % max(1, workload.dcp) != 0:
+    if not _dcp_divides_mesh(profile, tp_ranks, max(1, workload.dcp), pcp_ranks):
         pairs.append(("dcp_not_dividing_tp", True))
+    if (
+        profile.sparse_attn is not None
+        and profile.sparse_attn.kind == "csa"
+        and workload.dcp > 1
+    ):
+        pairs.append(("csa_dcp_unsupported", True))
     if profile.num_experts > 0 and (
         profile.num_experts % max(1, workload.ep) != 0
         or not (1 <= profile.top_k <= profile.num_experts)
@@ -685,11 +1027,13 @@ def evaluate_core_legality(
         for dtype in (
             profile.weight_dtype,
             profile.expert_dtype or profile.weight_dtype,
+            *((profile.expert_act_dtype,) if profile.expert_act_dtype else ()),
         )
     )
+    normalized_kv_dtype = canonical_kv_dtype(profile.kv_dtype)
     cache_dtype_gap = (
         profile.num_attention_layers > 0
-        and profile.kv_dtype.strip().lower() not in CORE_SUPPORTED_KV_DTYPES
+        and normalized_kv_dtype not in CORE_SUPPORTED_KV_DTYPES
     ) or (
         profile.num_linear_layers > 0
         and profile.state_dtype.strip().lower() not in CORE_SUPPORTED_STATE_DTYPES
@@ -698,6 +1042,13 @@ def evaluate_core_legality(
         bool(legality_ctx.plan_error)
         or not profile.is_periodic
         or profile.ar_slots_per_layer > CORE_LIMITS.max_ar_slots_per_layer
+    )
+    breaks = active_fusion_break_layers(profile, workload)
+    effective_groups, _ = active_layer_groups(profile, workload, breaks)
+    has_active_break = (scope == "whole_step" and bool(breaks)) or (
+        scope == "layer_group"
+        and bool(breaks)
+        and layer_groups_cross_fusion_breaks(effective_groups, breaks)
     )
     checks = (
         (scope in ("single_layer", "layer_group"), "scope_without_core_counterpart"),
@@ -718,6 +1069,7 @@ def evaluate_core_legality(
         (workload.phase not in FUSED_ELIGIBLE_PHASES, "phase_not_in_core"),
         (legality_ctx.ep_dp > 1, "all_to_all_not_in_core"),
         (family_gap, "family_not_in_core"),
+        (has_active_break, "fusion_break"),
         (dtype_gap, "dtype_not_in_core"),
         (cache_dtype_gap, "kv_or_state_dtype_not_in_core"),
         (planner_bad, "planner_rejected"),
@@ -809,6 +1161,76 @@ def _select_adaptive_ring(
     return best_choice
 
 
+def _per_op_vmem_budget(
+    scope_context: _ScopeContext,
+    profile: ModelProfile,
+) -> _ScopeVmemBudget:
+    """Compute static VMEM, activation bytes, and ops for `per_op` scope."""
+    static_vmem_bytes = max(1 << 20, scope_context.single_layer_dense_staging_bytes)
+    alpha = FP32_BYTES * profile.hidden_size
+    per_op_ok = static_vmem_bytes + alpha <= scope_context.vmem_budget
+    max_vmem_tokens = (
+        (scope_context.vmem_budget - static_vmem_bytes) // alpha if per_op_ok else 0
+    )
+    pass_tokens = min(scope_context.active_tokens, max_vmem_tokens)
+    return _ScopeVmemBudget(
+        static_vmem_bytes=static_vmem_bytes,
+        act_bytes=(
+            4.0
+            * effective_residual_streams(profile)
+            * scope_context.layers_local
+            * scope_context.token_residual_bytes
+            * scope_context.ced_token_scale
+        ),
+        ops_per_step=SUBLAYER_BOUNDARIES_PER_LAYER * scope_context.layers_local,
+        max_vmem_tokens=max_vmem_tokens,
+        num_vmem_splits=1,
+        feasible=per_op_ok,
+        reason="ok" if per_op_ok else "per_op_vmem_overflow",
+        selected_dense_slots=0,
+        selected_expert_slots=0,
+        dynamic_vmem_bytes=alpha * pass_tokens,
+    )
+
+
+def _fused_scope_feasibility_reason(
+    scope: FusionScope,
+    scope_context: _ScopeContext,
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+) -> tuple[bool, str]:
+    """Return `(feasible, reason)` for multi-layer and whole-step fusion scopes."""
+    preset_groups = scope_context.num_layer_groups
+    breaks = active_fusion_break_layers(profile, workload)
+    effective_groups, _ = active_layer_groups(profile, workload, breaks)
+    if (
+        scope == "layer_group"
+        and preset_groups == 0
+        and workload.pp == 1
+        and scope_context.num_segments == 1
+    ):
+        return (
+            False,
+            "No layer grouping: needs a model preset, pp > 1, or segment_layers",
+        )
+    if (
+        scope == "layer_group"
+        and breaks
+        and layer_groups_cross_fusion_breaks(effective_groups, breaks)
+    ):
+        return False, "Layer groups cross active host-table or CED fusion break"
+    if scope == "whole_step" and scope_context.no_whole_step:
+        if scope_context.plan_error:
+            return False, scope_context.plan_error
+        if scope_context.has_fusion_break:
+            return False, "Fusion break at host-table or CED boundary"
+        return (
+            False,
+            "Bounded by layer groups, single layers, or unmodeled layer family",
+        )
+    return True, "ok"
+
+
 def _scope_vmem_and_ops(
     scope: FusionScope,
     scope_context: _ScopeContext,
@@ -817,49 +1239,12 @@ def _scope_vmem_and_ops(
 ) -> _ScopeVmemBudget:
     """Compute static VMEM, activation HBM bytes, ops, splits, and ring slots."""
     if scope == "per_op":
-        static_vmem_bytes = max(1 << 20, scope_context.single_layer_dense_staging_bytes)
-        alpha = FP32_BYTES * profile.hidden_size
-        per_op_ok = static_vmem_bytes + alpha <= scope_context.vmem_budget
-        max_vmem_tokens = (
-            (scope_context.vmem_budget - static_vmem_bytes) // alpha if per_op_ok else 0
-        )
-        pass_tokens = (
-            min(scope_context.active_tokens, max_vmem_tokens) if per_op_ok else 0
-        )
-        return _ScopeVmemBudget(
-            static_vmem_bytes=static_vmem_bytes,
-            act_bytes=(
-                4.0
-                * max(1, profile.residual_streams)
-                * scope_context.layers_local
-                * scope_context.token_residual_bytes
-            ),
-            ops_per_step=SUBLAYER_BOUNDARIES_PER_LAYER * scope_context.layers_local,
-            max_vmem_tokens=max_vmem_tokens,
-            num_vmem_splits=1,
-            feasible=per_op_ok,
-            reason="ok" if per_op_ok else "per_op_vmem_overflow",
-            selected_dense_slots=0,
-            selected_expert_slots=0,
-            dynamic_vmem_bytes=alpha * pass_tokens,
-        )
+        return _per_op_vmem_budget(scope_context, profile)
 
-    feasible, reason = True, "ok"
+    feasible, reason = _fused_scope_feasibility_reason(
+        scope, scope_context, profile, workload
+    )
     preset_groups = scope_context.num_layer_groups
-    if (
-        scope == "layer_group"
-        and preset_groups == 0
-        and workload.pp == 1
-        and scope_context.num_segments == 1
-    ):
-        feasible = False
-        reason = "No layer grouping: needs a model preset, pp > 1, or segment_layers"
-    elif scope == "whole_step" and scope_context.no_whole_step:
-        feasible = False
-        reason = (
-            scope_context.plan_error
-            or "Bounded by layer groups, single layers, or unmodeled layer family"
-        )
 
     scratch_op_bytes = (
         max(
@@ -924,7 +1309,7 @@ def _scope_vmem_and_ops(
         if max_vmem_tokens == 0
         else ceil(scope_context.active_tokens / max_vmem_tokens)
     )
-    if max_vmem_tokens <= 0:
+    if feasible and max_vmem_tokens <= 0:
         feasible, reason = False, "Weight buffers exceed VMEM"
     tile_tokens = ceil(scope_context.active_tokens / max(1, num_vmem_splits))
     pass_tokens = 0 if max_vmem_tokens <= 0 else min(tile_tokens, max_vmem_tokens)
@@ -932,7 +1317,8 @@ def _scope_vmem_and_ops(
         2.0
         * (scope_context.layers_local if is_single_layer else group_count)
         * scope_context.token_residual_bytes
-        * max(1, profile.residual_streams)
+        * effective_residual_streams(profile)
+        * scope_context.ced_token_scale
     )
     return _ScopeVmemBudget(
         static_vmem_bytes=static_vmem_bytes,
