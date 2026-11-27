@@ -36,6 +36,7 @@ from vllm_torchtpu.megakernel.core import errors
 from .constants import (
     BF16_BYTES,
     BITS_FP8,
+    CED_HALF_DEPTH_MODEL_TYPES,
     DTYPE_BYTES,
     ENGRAM_SCALE_BLOCK_SIZE,
     FP8_DTYPES,
@@ -1182,6 +1183,8 @@ def _parse_hf_csa(
     text_config: Mapping[str, object],
     attention_geometry: tuple[int, int, int, int],
     kv_sources: Sequence[int],
+    *,
+    model_type: str = "",
 ) -> tuple[SparseAttnSpec, DcpSpan, int]:
     """Parse Compressed Sparse Attention v2 (CSA2) with Sliding Window Attention (SWA).
 
@@ -1234,7 +1237,20 @@ def _parse_hf_csa(
         * head_dim
         * FP32_BYTES
     )
-    ced_boundary_layer = _hf_int_scalar(text_config, "ced_boundary", default=0, lo=0)
+    resolved_model_type = (
+        (model_type or str(text_config.get("model_type") or ""))
+        .strip()
+        .lower()
+        .removesuffix("_text")
+    )
+    default_ced_boundary = (
+        num_layers // 2
+        if num_layers > 0 and resolved_model_type in CED_HALF_DEPTH_MODEL_TYPES
+        else 0
+    )
+    ced_boundary_layer = _hf_int_scalar(
+        text_config, "ced_boundary", default=default_ced_boundary, lo=0
+    )
     if num_layers > 0 and ced_boundary_layer >= num_layers:
         _arch_err(
             f"ced_boundary ({ced_boundary_layer}) must lie in "
@@ -1292,6 +1308,8 @@ def _parse_hf_msa(
 def _parse_hf_sparse_attn(
     text_config: Mapping[str, object],
     attention_geometry: tuple[int, int, int, int],
+    *,
+    model_type: str = "",
 ) -> tuple[SparseAttnSpec | None, DcpSpan, int]:
     """Parse sparse attention geometry (QSA, CSA2+SWA, or MSA) from HF config."""
     index_budget_tokens = _hf_int_scalar(text_config, "indexer_budget", default=0, lo=0)
@@ -1301,7 +1319,9 @@ def _parse_hf_sparse_attn(
         text_config.get("kv_source_layer_ids"), "kv_source_layer_ids"
     )
     if kv_source_layers:
-        return _parse_hf_csa(text_config, attention_geometry, kv_source_layers)
+        return _parse_hf_csa(
+            text_config, attention_geometry, kv_source_layers, model_type=model_type
+        )
     raw_sparse_config = text_config.get("sparse_attention_config")
     if raw_sparse_config is not None:
         sparse_attn_config = as_mapping(raw_sparse_config)
@@ -1628,6 +1648,7 @@ def parse_hf_config_profile(
     sparse_attn, dcp_span, ced_boundary = _parse_hf_sparse_attn(
         text_config,
         (num_layers, num_kv_heads, head_dim, o_lora_rank),
+        model_type=model_type,
     )
     hyper_connection = _parse_hf_hyper_connection(text_config)
     host_tables = _parse_hf_host_tables(

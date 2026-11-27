@@ -13,8 +13,10 @@
 # limitations under the License.
 """Verification tests for Flash megakernel advisor presets and physics.
 
-Covers Query-Selected Sparse Attention (QSA), HyperConnection (HC), and
-Per-Layer Embedding (PLE) presets, tolerances, and scaling contracts.
+Covers Query-Selected Sparse Attention (QSA), Compressed Sparse Attention (CSA),
+Sliding Window Attention (SWA), Chunked Encoder-Decoder (CED), HyperConnection
+(HC), Manifold-Constrained Hyper-Connections (mHC), Per-Layer Embedding (PLE),
+and Engram host-table presets, tolerances, and scaling contracts.
 """
 
 from __future__ import annotations
@@ -32,19 +34,26 @@ from tests.megakernel.advisor_test_helpers import (
     ROUND_HALF_UNIT_US,
     UNBOUNDED_RATE,
     load_hf_snapshot,
+    load_hf_snapshot_config,
     scope_by_name,
 )
 from tests.megakernel.test_advisor_specs import RUNTIME_DTYPE_OVERRIDES
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import constants, models, roofline, verdict, vmem
+from vllm_torchtpu.megakernel.core import errors
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
 TP_EP_8 = 8
 DCP_4 = 4
+DP_8 = 8
+EP_8 = 8
+SPEC_TOKENS_5 = 5
+PREFILL_WINDOW_1K = 1024
 CONTEXT_4K = 4096
 CONTEXT_32K = 32768
+CONTEXT_64K = 65536
 CONTEXT_128K = 131072
 BATCH_8 = 8
 
@@ -65,6 +74,7 @@ class FlashSweepExpectation:
 
 FLASH_PRESET_ALIASES: dict[str, tuple[str, ...]] = {
     "qwen3.8-flash-next": ("qwen3.8-flash", "qwen3.8-flash-next-fp8"),
+    "deepseek-v4.1-flash": ("deepseek-v4.1-flash", "deepseek-v41-flash"),
 }
 
 FLASH_SWEEP_EXPECTATIONS: dict[str, FlashSweepExpectation] = {
@@ -104,7 +114,48 @@ FLASH_SWEEP_EXPECTATIONS: dict[str, FlashSweepExpectation] = {
             host_table_hbm_overrides=(("ple", False),),
             batch_explicit=True,
         ),
-    )
+    ),
+    "deepseek-v4.1-flash": FlashSweepExpectation(
+        decode_axes=(1, EP_8, 1, SPEC_TOKENS_5),
+        saturation_axes=(1, DP_8, EP_8),
+        saturation_dp=DP_8,
+        prefill_pp=1,
+        prefill_host_table_overrides=(),
+        prefill_window=PREFILL_WINDOW_1K,
+        cli_args=(
+            "--model",
+            "deepseek-v4.1-flash",
+            "--phase",
+            "prefill",
+            "--batch",
+            str(BATCH_8),
+            "--isl",
+            str(PREFILL_WINDOW_1K),
+            "--tp",
+            "1",
+            "--dp",
+            str(DP_8),
+            "--ep",
+            str(EP_8),
+            "--execution",
+            "ced",
+            "--host-table-hbm",
+            "engram_l1=hbm",
+            "--json",
+        ),
+        cli_workload=advisor.WorkloadSpec(
+            phase="prefill",
+            batch=BATCH_8,
+            isl=PREFILL_WINDOW_1K,
+            osl=constants.DEFAULT_PREFILL_OSL,
+            tp=1,
+            dp=DP_8,
+            ep=EP_8,
+            execution="ced",
+            host_table_hbm_overrides=(("engram_l1", True),),
+            batch_explicit=True,
+        ),
+    ),
 }
 
 FLASH_PRESET_SLUGS: tuple[str, ...] = tuple(FLASH_SWEEP_EXPECTATIONS)
@@ -206,15 +257,18 @@ def _assert_snapshot_geometry_matches_preset(
     text_config: Mapping[str, object],
 ) -> None:
     """Assert preset layer counts, widths, and MoE dims match HF `text_config`."""
-    layer_types = text_config["layer_types"]
-    assert isinstance(layer_types, list)
     expected_num_layers = _require_int(text_config, "num_hidden_layers")
-    expected_num_linear_layers = sum(
-        1 for layer_type in layer_types if layer_type == "linear_attention"
-    )
-    expected_num_attention_layers = sum(
-        1 for layer_type in layer_types if layer_type == "full_attention"
-    )
+    layer_types = text_config.get("layer_types")
+    if isinstance(layer_types, list):
+        expected_num_linear_layers = sum(
+            1 for layer_type in layer_types if layer_type == "linear_attention"
+        )
+        expected_num_attention_layers = sum(
+            1 for layer_type in layer_types if layer_type == "full_attention"
+        )
+    else:
+        expected_num_linear_layers = 0
+        expected_num_attention_layers = expected_num_layers
     assert expected_num_linear_layers + expected_num_attention_layers == (
         expected_num_layers
     )
@@ -228,20 +282,31 @@ def _assert_snapshot_geometry_matches_preset(
     )
     assert preset.num_kv_heads == _require_int(text_config, "num_key_value_heads")
     assert preset.head_dim == _require_int(text_config, "head_dim")
-    assert preset.num_experts == _require_int(text_config, "num_experts")
+    expected_num_experts = (
+        _require_int(text_config, "num_experts")
+        if "num_experts" in text_config
+        else _require_int(text_config, "n_routed_experts")
+    )
+    assert preset.num_experts == expected_num_experts
     assert preset.top_k == _require_int(text_config, "num_experts_per_tok")
-    assert preset.moe_intermediate_size == _require_int(
-        text_config, "moe_intermediate_size"
+    expected_moe_inter = _require_int(text_config, "moe_intermediate_size")
+    assert preset.moe_intermediate_size == expected_moe_inter
+    expected_shared_inter = (
+        _require_int(text_config, "shared_expert_intermediate_size")
+        if "shared_expert_intermediate_size" in text_config
+        else _require_int(text_config, "n_shared_experts") * expected_moe_inter
     )
-    assert preset.shared_expert_intermediate_size == _require_int(
-        text_config, "shared_expert_intermediate_size"
-    )
+    assert preset.shared_expert_intermediate_size == expected_shared_inter
     assert preset.num_moe_layers == expected_num_layers
+    for field_name in ("q_lora_rank", "qk_rope_head_dim", "o_lora_rank", "o_groups"):
+        if field_name in text_config:
+            assert getattr(preset, field_name) == _require_int(text_config, field_name)
 
 
 def _assert_snapshot_dtypes_match_preset(
     preset: advisor.ModelProfile,
     preset_slug: str,
+    config_mapping: Mapping[str, object],
     text_config: Mapping[str, object],
     quant_config: Mapping[str, object],
 ) -> None:
@@ -250,24 +315,43 @@ def _assert_snapshot_dtypes_match_preset(
     expected_has_attn_gate = output_gate_text not in ("", "none", "null", "false")
     assert preset.has_attn_output_gate is expected_has_attn_gate
 
-    expected_model_dtype = constants.canonical_kv_dtype(str(text_config["dtype"]))
-    expected_expert_dtype = str(quant_config["quant_method"]).lower()
-    expected_expert_act_dtype = (
-        expected_expert_dtype
-        if str(quant_config.get("activation_scheme", "")).lower() == "dynamic"
-        else ""
+    raw_model_dtype = text_config.get("dtype") or config_mapping["dtype"]
+    expected_model_dtype = constants.canonical_kv_dtype(str(raw_model_dtype))
+    quant_method = str(quant_config["quant_method"]).lower()
+    has_attention_skip = bool(
+        quant_config.get("modules_to_not_convert") or quant_config.get("ignore")
     )
+    expected_weight_dtype = expected_model_dtype if has_attention_skip else quant_method
     weight_block_size = quant_config["weight_block_size"]
     assert isinstance(weight_block_size, list)
     expected_weight_block_k = int(weight_block_size[-1])
+    raw_expert_dtype = str(quant_config.get("expert_dtype") or quant_method).lower()
+    scale_fmt = str(quant_config.get("scale_fmt") or "").strip().lower()
+    expected_expert_dtype = (
+        "mxfp4"
+        if raw_expert_dtype == "fp4"
+        and scale_fmt == "ue8m0"
+        and expected_weight_block_k == constants.MXFP4_BLOCK_K
+        else raw_expert_dtype
+    )
+    expected_act_dtype = (
+        expected_model_dtype if has_attention_skip else expected_weight_dtype
+    )
+    expected_expert_act_dtype = (
+        expected_expert_dtype
+        if has_attention_skip
+        and str(quant_config.get("activation_scheme", "")).lower() == "dynamic"
+        else ""
+    )
     expected_runtime_overrides = RUNTIME_DTYPE_OVERRIDES[preset_slug]
+    expected_state_dtype = expected_runtime_overrides.get("state_dtype", "bf16")
 
-    assert preset.weight_dtype == expected_model_dtype
+    assert preset.weight_dtype == expected_weight_dtype
     assert preset.expert_dtype == expected_expert_dtype
-    assert preset.act_dtype == expected_model_dtype
+    assert preset.act_dtype == expected_act_dtype
     assert preset.expert_act_dtype == expected_expert_act_dtype
     assert preset.kv_dtype == expected_runtime_overrides["kv_dtype"]
-    assert preset.state_dtype == expected_runtime_overrides["state_dtype"]
+    assert preset.state_dtype == expected_state_dtype
     assert preset.weight_block_k == expected_weight_block_k
 
 
@@ -300,7 +384,9 @@ def test_flash_snapshot_matches_preset_and_geometry(preset_slug: str) -> None:
     assert mismatches == []
 
     _assert_snapshot_geometry_matches_preset(preset, text_config)
-    _assert_snapshot_dtypes_match_preset(preset, preset_slug, text_config, quant_config)
+    _assert_snapshot_dtypes_match_preset(
+        preset, preset_slug, config_mapping, text_config, quant_config
+    )
 
 
 @pytest.mark.parametrize("preset_slug", FLASH_PRESET_SLUGS)
@@ -309,18 +395,92 @@ def test_flash_sparse_attention_specs(preset_slug: str) -> None:
     text_config = _load_snapshot_text_config(preset_slug)
     preset = models.resolve_model_profile(preset_slug)
     assert preset.sparse_attn is not None
-    assert preset.sparse_attn.kind == "qsa"
-    assert preset.sparse_attn.select_tokens == _expected_qsa_select_tokens(text_config)
-    assert preset.sparse_attn.index_heads == _require_int(
-        text_config, "indexer_n_heads"
-    )
+    if preset.sparse_attn.kind == "qsa":
+        assert preset.sparse_attn.select_tokens == _expected_qsa_select_tokens(
+            text_config
+        )
+        assert preset.sparse_attn.index_heads == _require_int(
+            text_config, "indexer_n_heads"
+        )
+        assert preset.sparse_attn.index_kv_heads == _require_int(
+            text_config, "indexer_kv_heads"
+        )
+        assert preset.sparse_attn.index_dim == _require_int(
+            text_config, "indexer_head_dim"
+        )
+        assert preset.sparse_attn.index_compress_ratio == _require_int(
+            text_config, "indexer_compress_ratio"
+        )
+        return
+
+    assert preset.sparse_attn.kind == "csa"
+    assert preset.sparse_attn.select_tokens == _require_int(text_config, "index_topk")
+    assert preset.sparse_attn.index_heads == _require_int(text_config, "index_n_heads")
     assert preset.sparse_attn.index_kv_heads == _require_int(
-        text_config, "indexer_kv_heads"
+        text_config, "num_key_value_heads"
     )
-    assert preset.sparse_attn.index_dim == _require_int(text_config, "indexer_head_dim")
-    assert preset.sparse_attn.index_compress_ratio == _require_int(
-        text_config, "indexer_compress_ratio"
+    assert preset.sparse_attn.index_dim == _require_int(text_config, "index_head_dim")
+    assert preset.sparse_attn.index_compress_ratio == 1
+    assert preset.sparse_attn.window_tokens == _require_int(
+        text_config, "sliding_window"
     )
+    kv_source_layers = text_config["kv_source_layer_ids"]
+    index_source_layers = text_config["index_source_layer_ids"]
+    assert isinstance(kv_source_layers, list)
+    assert isinstance(index_source_layers, list)
+    assert len(preset.sparse_attn.kv_owners) == len(kv_source_layers)
+    assert len(preset.sparse_attn.index_owners) == len(index_source_layers)
+
+
+def test_deepseek_v41_ced_boundary_half_depth_and_unpatched_public_resolution() -> None:
+    """Verify DeepSeek-V4.1 derives half-depth CED boundary via unpatched public API."""
+    snapshot_config = load_hf_snapshot_config("deepseek-v4.1-flash")
+    text_config = snapshot_config["text_config"]
+    assert isinstance(text_config, dict)
+    assert "ced_boundary" not in text_config
+    num_layers = _require_int(text_config, "num_hidden_layers")
+    expected_half_depth = num_layers // 2
+
+    resolved = models.model_profile_from_hf_config(snapshot_config)
+    preset = models.resolve_model_profile("deepseek-v4.1-flash")
+    assert resolved.ced_boundary == expected_half_depth
+    assert preset.ced_boundary == expected_half_depth
+    assert advisor.resolve_model_profile(snapshot_config).ced_boundary == (
+        expected_half_depth
+    )
+
+    alt_candidate_config = load_hf_snapshot_config("deepseek-v4.1-flash")
+    alt_text = alt_candidate_config["text_config"]
+    assert isinstance(alt_text, dict)
+    alt_candidate_layer = expected_half_depth - 2
+    alt_text["candidate_source_layer_id"] = alt_candidate_layer
+    alt_profile = models.parse_hf_config_profile(
+        alt_candidate_config, name="deepseek-v41-alt-candidate"
+    )
+    assert alt_profile.ced_boundary == expected_half_depth
+
+    optout_config = load_hf_snapshot_config("deepseek-v4.1-flash")
+    optout_text = optout_config["text_config"]
+    assert isinstance(optout_text, dict)
+    optout_text["ced_boundary"] = 0
+    assert models.parse_hf_config_profile(optout_config).ced_boundary == 0
+
+    explicit_config = load_hf_snapshot_config("deepseek-v4.1-flash")
+    explicit_text = explicit_config["text_config"]
+    assert isinstance(explicit_text, dict)
+    explicit_boundary = 12
+    explicit_text["ced_boundary"] = explicit_boundary
+    assert (
+        models.parse_hf_config_profile(explicit_config).ced_boundary
+        == explicit_boundary
+    )
+
+    oob_config = load_hf_snapshot_config("deepseek-v4.1-flash")
+    oob_text = oob_config["text_config"]
+    assert isinstance(oob_text, dict)
+    oob_text["ced_boundary"] = num_layers
+    with pytest.raises(models.UnsupportedArchitectureError, match="ced_boundary"):
+        models.parse_hf_config_profile(oob_config)
 
 
 @pytest.mark.parametrize("preset_slug", FLASH_PRESET_SLUGS)
@@ -375,6 +535,11 @@ def test_flash_cli_and_regime_sweep_parity(
     cli_payload = json.loads(capsys.readouterr().out)
     api_report = advisor.advise(preset_slug, expected.cli_workload, "tpu7x")
     assert cli_payload == json.loads(json.dumps(api_report.to_dict()))
+
+    sweep_exit_code = advisor.main(["--model", preset_slug, "--regime-sweep", "--json"])
+    assert sweep_exit_code == 0
+    sweep_cli_payload = json.loads(capsys.readouterr().out)
+    assert sweep_cli_payload == json.loads(json.dumps(sweep.to_dict()))
 
 
 def test_qwen38_lowrank_hc_and_ple_host_table_specs() -> None:
@@ -711,63 +876,817 @@ def test_qwen38_lowrank_hc_and_decode_ple_residency() -> None:
     ) == pytest.approx(expected_tp8_ple_gb, abs=_hbm_diff_tolerance_gb())
 
 
-def test_qwen38_fp32_gdn_state_and_core_readiness() -> None:
-    """Verify FP32 GDN state and QSA/HC separate physics winner from core limits."""
-    preset = models.resolve_model_profile("qwen3.8-flash-next")
-    low_batch_workload = advisor.WorkloadSpec(
-        phase="verify",
+def _expected_deepseek_v41_attn_params(
+    text_config: Mapping[str, object],
+    tp_ranks: int,
+) -> int:
+    """Derive grouped O-LoRA and shared-MQA attention parameters from snapshot."""
+    hidden_size = _require_int(text_config, "hidden_size")
+    num_heads = _require_int(text_config, "num_attention_heads")
+    num_kv_heads = _require_int(text_config, "num_key_value_heads")
+    head_dim = _require_int(text_config, "head_dim")
+    q_lora_rank = _require_int(text_config, "q_lora_rank")
+    o_lora_rank = _require_int(text_config, "o_lora_rank")
+    o_groups = _require_int(text_config, "o_groups")
+    local_q_dim = (num_heads // tp_ranks) * head_dim
+    # Q_a + Q_b + shared-MQA KV (kv_head=1 replicated) + O_a + grouped O_b.
+    return (
+        hidden_size * q_lora_rank
+        + q_lora_rank * local_q_dim
+        + hidden_size * num_kv_heads * head_dim
+        + local_q_dim * o_lora_rank
+        + hidden_size * math.ceil(o_groups * o_lora_rank / tp_ranks)
+    )
+
+
+def _expected_mhc_total_params(text_config: Mapping[str, object]) -> int:
+    """Derive Manifold-Constrained Hyper-Connection parameter total from snapshot."""
+    num_layers = _require_int(text_config, "num_hidden_layers")
+    hidden_size = _require_int(text_config, "hidden_size")
+    hc_streams = _require_int(text_config, "hc_mult")
+    per_sublayer = (hc_streams**2 + constants.MHC_DYNAMIC_PROJ_TERMS * hc_streams) * (
+        hc_streams * hidden_size
+    )
+    return num_layers * constants.SUBLAYER_BOUNDARIES_PER_LAYER * per_sublayer
+
+
+def _expected_engram_geometry(
+    text_config: Mapping[str, object],
+) -> tuple[tuple[int, ...], list[int], float]:
+    """Derive Engram layer IDs, table byte sizes, and per-table H2D bytes."""
+    raw_layers = text_config["engram_layer_ids"]
+    raw_counts = text_config["engram_num_embeddings"]
+    assert isinstance(raw_layers, list)
+    assert isinstance(raw_counts, list)
+    layer_ids = tuple(int(layer_id) for layer_id in raw_layers)
+    ngram_orders = _require_int(text_config, "engram_max_ngram_size") - 1
+    engram_heads = _require_int(text_config, "engram_n_heads")
+    engram_head_dim = _require_int(text_config, "engram_head_dim")
+    # 1 B/elem plus 1 B scale per ENGRAM_SCALE_BLOCK_SIZE (32) elements.
+    row_bytes = (
+        engram_head_dim * (constants.ENGRAM_SCALE_BLOCK_SIZE + 1)
+    ) // constants.ENGRAM_SCALE_BLOCK_SIZE
+    table_bytes = [int(count) * row_bytes for count in raw_counts]
+    per_table_h2d_bytes = float(
+        ngram_orders
+        * engram_heads
+        * engram_head_dim
+        * (1.0 + 1.0 / constants.ENGRAM_SCALE_BLOCK_SIZE)
+    )
+    return layer_ids, table_bytes, per_table_h2d_bytes
+
+
+def _expected_csa_linear_rate_bytes(
+    text_config: Mapping[str, object],
+    kv_bytes_per_elem: float,
+) -> float:
+    """Derive per-token per-request CSA linear KV + index rate from snapshot."""
+    kv_sources = text_config["kv_source_layer_ids"]
+    index_sources = text_config["index_source_layer_ids"]
+    compress_ratios = text_config["compress_ratios"]
+    assert isinstance(kv_sources, list)
+    assert isinstance(index_sources, list)
+    assert isinstance(compress_ratios, list)
+    num_kv_heads = _require_int(text_config, "num_key_value_heads")
+    head_dim = _require_int(text_config, "head_dim")
+    index_head_dim = _require_int(text_config, "index_head_dim")
+    # Shared-MQA KV owners store 1 head * head_dim in kv_dtype + 4 B overhead.
+    kv_rate = sum(
+        (num_kv_heads * head_dim * kv_bytes_per_elem + constants.WORD_ALIGN_BYTES)
+        / int(compress_ratios[int(layer_id)])
+        for layer_id in kv_sources
+    )
+    # Index owners store 1 FP8 byte/elem + 4 B overhead regardless of kv_dtype.
+    index_rate = sum(
+        (index_head_dim * 1.0 + constants.WORD_ALIGN_BYTES)
+        / int(compress_ratios[int(layer_id)])
+        for layer_id in index_sources
+    )
+    return kv_rate + index_rate
+
+
+def test_dsv41_engram_wkv_params_max_scan_and_hbm_unblocks_decode_whole_step() -> None:
+    """Verify Engram params, scan caps, decode whole-step unblock, and CSA kv_dtype."""
+    preset = models.resolve_model_profile("deepseek-v4.1-flash")
+    text_config = _load_snapshot_text_config("deepseek-v4.1-flash")
+
+    ngram_orders = _require_int(text_config, "engram_max_ngram_size") - 1
+    engram_heads = _require_int(text_config, "engram_n_heads")
+    engram_head_dim = _require_int(text_config, "engram_head_dim")
+    expected_engram_proj_per_table = (
+        ngram_orders
+        * engram_heads
+        * engram_head_dim
+        * (preset.residual_streams + 1)
+        * preset.hidden_size
+    )
+    engram_layers, engram_table_bytes, _ = _expected_engram_geometry(text_config)
+    expected_engram_proj_total = len(engram_layers) * expected_engram_proj_per_table
+    assert len(preset.host_tables) == len(engram_layers)
+    assert all(
+        host_table.dense_proj_params == expected_engram_proj_per_table
+        for host_table in preset.host_tables
+    )
+    assert (
+        sum(host_table.dense_proj_params for host_table in preset.host_tables)
+        == expected_engram_proj_total
+    )
+    assert (
+        roofline.compute_decoder_param_count(preset)
+        - roofline.compute_decoder_param_count(replace(preset, host_tables=()))
+        == expected_engram_proj_total
+    )
+
+    assert preset.sparse_attn is not None
+    assert all(owner.elem_bytes is None for owner in preset.sparse_attn.kv_owners)
+    assert all(owner.elem_bytes == 1.0 for owner in preset.sparse_attn.index_owners)
+
+    tpu7x_chip = advisor.resolve_chip_spec("tpu7x")
+    decode_cpu_workload = advisor.WorkloadSpec(
+        phase="decode",
         batch=BATCH_8,
-        spec_tokens=3,
+        context=CONTEXT_32K,
+        tp=1,
+        dp=DP_8,
+        ep=EP_8,
+        dispatch_regime="zero_floor",
+        op_overhead_us=0.0,
+    )
+    cpu_report = advisor.advise(preset, decode_cpu_workload, tpu7x_chip)
+    cpu_whole_step = scope_by_name(cpu_report, "whole_step")
+    assert cpu_whole_step.feasible is False
+    assert "fusion_break" in cpu_whole_step.blockers
+    assert cpu_report.recommended_scope == "layer_group"
+
+    decode_hbm_workload = replace(
+        decode_cpu_workload,
+        host_table_hbm_overrides=(("engram_l1", True), ("engram_l14", True)),
+    )
+    hbm_report = advisor.advise(preset, decode_hbm_workload, tpu7x_chip)
+    hbm_whole_step = scope_by_name(hbm_report, "whole_step")
+    assert hbm_whole_step.feasible is True
+    assert "fusion_break" not in hbm_whole_step.blockers
+    assert hbm_report.recommended_scope == "whole_step"
+    assert hbm_report.hbm_fits is True
+    expected_engram_hbm_delta_gb = sum(engram_table_bytes) / (DP_8 * BYTES_PER_GB)
+    assert (hbm_report.hbm_used_gb - cpu_report.hbm_used_gb) == pytest.approx(
+        expected_engram_hbm_delta_gb, abs=_hbm_diff_tolerance_gb()
+    )
+
+    candidate_source_layer = _require_int(text_config, "candidate_source_layer_id")
+    expected_candidate_scan_cap = _require_int(
+        text_config, "candidate_topk_blocks"
+    ) * _require_int(text_config, "candidate_block_size")
+    index_source_layers = text_config["index_source_layer_ids"]
+    assert isinstance(index_source_layers, list)
+    expected_capped_count = sum(
+        1 for layer_id in index_source_layers if int(layer_id) > candidate_source_layer
+    )
+    uncapped_index_owners = tuple(
+        replace(owner, max_scan_records=None)
+        for owner in preset.sparse_attn.index_owners
+    )
+    uncapped_profile = models.finalize_model_profile(
+        replace(
+            preset,
+            sparse_attn=replace(preset.sparse_attn, index_owners=uncapped_index_owners),
+        )
+    )
+    capped_owners = [
+        owner.max_scan_records
+        for owner in preset.sparse_attn.index_owners
+        if owner.max_scan_records is not None
+    ]
+    assert capped_owners == [expected_candidate_scan_cap] * expected_capped_count
+
+    at_cap_workload = replace(decode_cpu_workload, context=expected_candidate_scan_cap)
+    assert (
+        scope_by_name(
+            advisor.advise(preset, at_cap_workload, tpu7x_chip), "per_op"
+        ).hbm_us
+        == scope_by_name(
+            advisor.advise(uncapped_profile, at_cap_workload, tpu7x_chip), "per_op"
+        ).hbm_us
+    )
+    capped_32k_per_op = scope_by_name(cpu_report, "per_op")
+    uncapped_32k_per_op = scope_by_name(
+        advisor.advise(uncapped_profile, decode_cpu_workload, tpu7x_chip), "per_op"
+    )
+    assert capped_32k_per_op.hbm_us < uncapped_32k_per_op.hbm_us
+
+    bf16_kv_profile = models.resolve_model_profile(
+        "deepseek-v4.1-flash", kv_dtype="bf16"
+    )
+    bf16_kv_report = advisor.advise(bf16_kv_profile, decode_cpu_workload, tpu7x_chip)
+    assert bf16_kv_report.hbm_used_gb > cpu_report.hbm_used_gb
+    assert scope_by_name(bf16_kv_report, "per_op").hbm_us > capped_32k_per_op.hbm_us
+
+
+def test_deepseek_v41_grouped_o_lora_ced_and_decoder_param_math() -> None:
+    """Verify DeepSeek-V4.1-Flash grouped O-LoRA, CED, decoder params, and MXFP4 HBM."""
+    text_config = _load_snapshot_text_config("deepseek-v4.1-flash")
+    preset = models.resolve_model_profile("deepseek-v4.1-flash")
+    num_layers = _require_int(text_config, "num_hidden_layers")
+    hidden_size = _require_int(text_config, "hidden_size")
+    num_experts = _require_int(text_config, "n_routed_experts")
+    moe_inter = _require_int(text_config, "moe_intermediate_size")
+    shared_inter = _require_int(text_config, "n_shared_experts") * moe_inter
+    index_heads = _require_int(text_config, "index_n_heads")
+    index_dim = _require_int(text_config, "index_head_dim")
+    q_lora_rank = _require_int(text_config, "q_lora_rank")
+    index_owners = text_config["index_source_layer_ids"]
+    engram_layers, _, _ = _expected_engram_geometry(text_config)
+    assert isinstance(index_owners, list)
+    half_depth_divisor = 2
+    assert preset.ced_boundary == num_layers // half_depth_divisor
+    assert preset.residual_streams == _require_int(text_config, "hc_mult")
+
+    expected_attn_tp1 = _expected_deepseek_v41_attn_params(text_config, 1)
+    expected_attn_tp8 = _expected_deepseek_v41_attn_params(text_config, TP_EP_8)
+    assert roofline.compute_attention_params(preset, 1, 1)[3] == expected_attn_tp1
+    assert roofline.compute_attention_params(preset, TP_EP_8, 1)[3] == expected_attn_tp8
+
+    swiglu_matrices = 3
+    engram_orders = _require_int(text_config, "engram_max_ngram_size") - 1
+    engram_heads = _require_int(text_config, "engram_n_heads")
+    engram_head_dim = _require_int(text_config, "engram_head_dim")
+    engram_proj_params = (
+        len(engram_layers)
+        * engram_orders
+        * engram_heads
+        * engram_head_dim
+        * (preset.residual_streams + 1)
+        * hidden_size
+    )
+    expected_decoder_params = (
+        num_layers
+        * (
+            expected_attn_tp1
+            + index_heads * index_dim * q_lora_rank
+            + swiglu_matrices * hidden_size * shared_inter
+            + num_experts * swiglu_matrices * hidden_size * moe_inter
+            + hidden_size * num_experts
+        )
+        + len(index_owners) * hidden_size * (index_dim + index_heads)
+        + _expected_mhc_total_params(text_config)
+        + engram_proj_params
+    )
+    assert roofline.compute_decoder_param_count(preset) == expected_decoder_params
+
+    # Verify MXFP4 routed-expert HBM bytes via advisor.advise against bf16 and fp8.
+    probe_workload = advisor.WorkloadSpec(
+        phase="decode", batch=BATCH_8, context=CONTEXT_4K, tp=1, dp=DP_8, ep=EP_8
+    )
+    mxfp4_report = advisor.advise(preset, probe_workload, "tpu7x")
+    bf16_report = advisor.advise(
+        models.resolve_model_profile("deepseek-v4.1-flash", expert_dtype="bf16"),
+        probe_workload,
+        "tpu7x",
+    )
+    fp8_report = advisor.advise(
+        models.resolve_model_profile("deepseek-v4.1-flash", expert_dtype="fp8"),
+        probe_workload,
+        "tpu7x",
+    )
+    routed_params_per_rank = (
+        num_layers * (num_experts // EP_8) * swiglu_matrices * hidden_size * moe_inter
+    )
+    bf16_delta_gb = (
+        routed_params_per_rank
+        * (constants.DTYPE_BYTES["bf16"] - constants.DTYPE_BYTES["mxfp4"])
+        / BYTES_PER_GB
+    )
+    fp8_delta_gb = (
+        routed_params_per_rank
+        * (constants.DTYPE_BYTES["fp8"] - constants.DTYPE_BYTES["mxfp4"])
+        / BYTES_PER_GB
+    )
+    assert (bf16_report.hbm_used_gb - mxfp4_report.hbm_used_gb) == pytest.approx(
+        bf16_delta_gb, abs=_hbm_diff_tolerance_gb()
+    )
+    assert (fp8_report.hbm_used_gb - mxfp4_report.hbm_used_gb) == pytest.approx(
+        fp8_delta_gb, abs=_hbm_diff_tolerance_gb()
+    )
+
+
+def test_deepseek_v41_sweep_uses_ced_execution_and_csa_rejects_dcp_gt_1() -> None:
+    """Verify DeepSeek-V4.1-Flash sweeps propagate CED and CSA rejects dcp > 1."""
+    preset = models.resolve_model_profile("deepseek-v4.1-flash")
+    deployment = models.DEPLOYMENT_PRESETS["deepseek-v4.1-flash"]
+    assert (
+        deployment.decode.tp,
+        deployment.decode.dp,
+        deployment.decode.ep,
+        deployment.decode.spec_tokens,
+        deployment.decode.execution,
+    ) == (1, DP_8, EP_8, SPEC_TOKENS_5, "ced")
+    assert (
+        deployment.prefill.tp,
+        deployment.prefill.dp,
+        deployment.prefill.ep,
+        deployment.prefill.execution,
+    ) == (1, DP_8, EP_8, "ced")
+    assert deployment.saturation is not None
+    assert (
+        deployment.saturation.tp,
+        deployment.saturation.dp,
+        deployment.saturation.ep,
+        deployment.saturation.execution,
+    ) == (1, DP_8, EP_8, "ced")
+    assert deployment.prefill_windows == (PREFILL_WINDOW_1K,)
+
+    tpu7x_chip = advisor.resolve_chip_spec("tpu7x")
+    sweep = advisor.advise_regimes(preset, tpu7x_chip)
+    assert sweep.parallelism.execution == "ced"
+    assert sweep.prefill_parallelism is not None
+    assert sweep.prefill_parallelism.execution == "ced"
+    assert sweep.saturation_parallelism is not None
+    assert sweep.saturation_parallelism.execution == "ced"
+    assert all(entry.workload["execution"] == "ced" for entry in sweep.regimes)
+
+    prefill_window = next(
+        entry
+        for entry in sweep.regimes
+        if entry.label == f"Preset Prefill Window (W={PREFILL_WINDOW_1K})"
+    )
+    assert prefill_window.hbm_fits is True
+    full_prefill = advisor.advise(
+        preset,
+        advisor.WorkloadSpec(
+            phase="prefill",
+            batch=DP_8,
+            isl=PREFILL_WINDOW_1K,
+            osl=constants.DEFAULT_PREFILL_OSL,
+            chunk_size=PREFILL_WINDOW_1K,
+            tp=1,
+            dp=DP_8,
+            ep=EP_8,
+            execution="full",
+            moe_mode="grouped_on_chip",
+            moe_mode_explicit=True,
+        ),
+        tpu7x_chip,
+    )
+    ced_per_op_scope = next(
+        scope_entry
+        for scope_entry in prefill_window.scopes
+        if scope_entry["scope"] == "per_op"
+    )
+    assert (
+        float(str(ced_per_op_scope["step_bound_us"]))
+        < scope_by_name(full_prefill, "per_op").step_bound_us
+    )
+
+    unsupported_dcp_workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=BATCH_8,
         context=CONTEXT_4K,
-        tp=TP_EP_8,
-        ep=TP_EP_8,
+        tp=DCP_4,
+        dp=2,
+        ep=EP_8,
         dcp=DCP_4,
     )
-    low_batch_report = advisor.advise(preset, low_batch_workload, "tpu7x")
-    low_batch_whole_step = scope_by_name(low_batch_report, "whole_step")
-    low_batch_per_op = scope_by_name(low_batch_report, "per_op")
-    assert low_batch_report.hbm_fits is True
-    assert low_batch_report.recommended_scope == "whole_step"
-    assert low_batch_report.core_support == "outside_core_limits"
-    assert low_batch_report.core_ready is False
-    assert low_batch_report.core_ready_scope == "per_op"
-    assert "family_not_in_core" in low_batch_report.core_blockers
-    assert "kv_or_state_dtype_not_in_core" in low_batch_report.core_blockers
-    assert low_batch_whole_step.num_vmem_splits == 1
-    assert low_batch_whole_step.step_achievable_us < low_batch_per_op.step_achievable_us
-
-    split_batch_workload = replace(
-        low_batch_workload,
-        batch=64,
-        max_rows_per_call=64,
+    reasons, has_hard = vmem.collect_validation_reasons(
+        preset, unsupported_dcp_workload, tpu7x_chip
     )
-    split_batch_report = advisor.advise(preset, split_batch_workload, "tpu7x")
-    split_batch_whole_step = scope_by_name(split_batch_report, "whole_step")
-    split_batch_per_op = scope_by_name(split_batch_report, "per_op")
-    assert split_batch_whole_step.num_vmem_splits > 1
+    assert has_hard is True
+    assert "csa_dcp_unsupported" in reasons
+    with pytest.raises(errors.MegakernelConfigError, match="csa_dcp_unsupported"):
+        vmem.validate_advise_inputs(preset, unsupported_dcp_workload, tpu7x_chip)
+    with pytest.raises(errors.MegakernelConfigError, match="csa_dcp_unsupported"):
+        advisor.evaluate_scopes(preset, unsupported_dcp_workload, tpu7x_chip)
+    with pytest.raises(errors.MegakernelConfigError, match="csa_dcp_unsupported"):
+        advisor.advise(preset, unsupported_dcp_workload, tpu7x_chip)
+
+
+def _assert_csa_advise_kv_and_swa_scaling(
+    preset: advisor.ModelProfile,
+    text_config: Mapping[str, object],
+    tpu7x_chip: advisor.ChipSpec,
+) -> None:
+    """Assert `advise` `hbm_used_gb` scales by linear KV rate and caps SWA at window."""
+    num_layers = _require_int(text_config, "num_hidden_layers")
+    num_kv_heads = _require_int(text_config, "num_key_value_heads")
+    head_dim = _require_int(text_config, "head_dim")
+    sliding_window = _require_int(text_config, "sliding_window")
+    fp8_bytes = constants.DTYPE_BYTES[constants.canonical_kv_dtype(preset.kv_dtype)]
+    bf16_bytes = constants.DTYPE_BYTES["bf16"]
+    linear_rate_fp8 = _expected_csa_linear_rate_bytes(text_config, fp8_bytes)
+    linear_rate_bf16 = _expected_csa_linear_rate_bytes(text_config, bf16_bytes)
+    # SWA caches shared-MQA BF16 window tokens across all layers up to sliding_window.
+    swa_rate_per_tok = float(
+        num_layers * num_kv_heads * head_dim * constants.BF16_BYTES
+    )
+
+    below_window_ctx = sliding_window // 2
+    batch_local = 512 // DP_8
+    base_kv_workload = advisor.WorkloadSpec(
+        phase="decode", batch=512, tp=1, dp=DP_8, ep=EP_8
+    )
+    hbm_below = advisor.advise(
+        preset, replace(base_kv_workload, context=below_window_ctx), tpu7x_chip
+    ).hbm_used_gb
+    hbm_at_window = advisor.advise(
+        preset, replace(base_kv_workload, context=sliding_window), tpu7x_chip
+    ).hbm_used_gb
+    hbm_high = advisor.advise(
+        preset, replace(base_kv_workload, context=CONTEXT_64K), tpu7x_chip
+    ).hbm_used_gb
+    expected_below_delta_gb = (
+        batch_local
+        * (sliding_window - below_window_ctx)
+        * (swa_rate_per_tok + linear_rate_fp8)
+        / BYTES_PER_GB
+    )
+    expected_above_delta_gb = (
+        batch_local * (CONTEXT_64K - sliding_window) * linear_rate_fp8 / BYTES_PER_GB
+    )
+    assert (hbm_at_window - hbm_below) == pytest.approx(
+        expected_below_delta_gb, abs=_hbm_diff_tolerance_gb()
+    )
+    assert (hbm_high - hbm_at_window) == pytest.approx(
+        expected_above_delta_gb, abs=_hbm_diff_tolerance_gb()
+    )
+
+    bf16_preset = models.resolve_model_profile("deepseek-v4.1-flash", kv_dtype="bf16")
+    hbm_bf16_window = advisor.advise(
+        bf16_preset, replace(base_kv_workload, context=sliding_window), tpu7x_chip
+    ).hbm_used_gb
+    hbm_bf16_high = advisor.advise(
+        bf16_preset, replace(base_kv_workload, context=CONTEXT_64K), tpu7x_chip
+    ).hbm_used_gb
+    expected_bf16_above_delta_gb = (
+        batch_local * (CONTEXT_64K - sliding_window) * linear_rate_bf16 / BYTES_PER_GB
+    )
+    assert (hbm_bf16_high - hbm_bf16_window) == pytest.approx(
+        expected_bf16_above_delta_gb, abs=_hbm_diff_tolerance_gb()
+    )
+
+
+def test_deepseek_v41_csa_owners_and_mhc_sinkhorn() -> None:
+    """Verify CSA2 owner conservation, HBM scaling, and mHC Sinkhorn math."""
+    text_config = _load_snapshot_text_config("deepseek-v4.1-flash")
+    preset = models.resolve_model_profile("deepseek-v4.1-flash")
+    assert "csa" in preset.layer_families
+    assert "mhc" in preset.layer_families
+    assert "dsa" not in preset.layer_families
+    assert models.has_dsa_profile(preset) is False
+
+    num_layers = _require_int(text_config, "num_hidden_layers")
+    num_kv_heads = _require_int(text_config, "num_key_value_heads")
+    head_dim = _require_int(text_config, "head_dim")
+    sliding_window = _require_int(text_config, "sliding_window")
+    compress_ratios = text_config["compress_ratios"]
+    kv_sources = text_config["kv_source_layer_ids"]
+    index_sources = text_config["index_source_layer_ids"]
+    assert isinstance(compress_ratios, list)
+    assert isinstance(kv_sources, list)
+    assert isinstance(index_sources, list)
+    # 3 compressed KV owners keep 2-token FP32 RoPE ring states (2 * head_dim * 4 B).
+    compressed_kv_owner_count = sum(
+        1 for layer_id in kv_sources if int(compress_ratios[int(layer_id)]) > 1
+    )
+    expected_ring_bytes = (
+        compressed_kv_owner_count * 2 * head_dim * constants.FP32_BYTES
+    )
+    candidate_source_layer = _require_int(text_config, "candidate_source_layer_id")
+    expected_candidate_scan_cap = _require_int(
+        text_config, "candidate_topk_blocks"
+    ) * _require_int(text_config, "candidate_block_size")
+    expected_capped_count = sum(
+        1 for layer_id in index_sources if int(layer_id) > candidate_source_layer
+    )
+
+    sparse_attn = preset.sparse_attn
+    assert sparse_attn is not None
+    assert sparse_attn.kind == "csa"
+    assert sparse_attn.window_tokens == sliding_window
+    assert sparse_attn.window_bytes_per_token == float(
+        num_kv_heads * head_dim * constants.BF16_BYTES
+    )
+    assert len(sparse_attn.window_layers) == num_layers
+    assert sparse_attn.shared_kv_mqa is True
+    assert sparse_attn.kv_owner_ring_bytes_per_req == expected_ring_bytes
+    assert len(sparse_attn.kv_owners) == len(kv_sources)
+    assert len(sparse_attn.index_owners) == len(index_sources)
+    capped_owners = [
+        owner.max_scan_records
+        for owner in sparse_attn.index_owners
+        if owner.max_scan_records
+    ]
+    assert capped_owners == [expected_candidate_scan_cap] * expected_capped_count
+
+    tpu7x_chip = advisor.resolve_chip_spec("tpu7x")
+    _assert_csa_advise_kv_and_swa_scaling(preset, text_config, tpu7x_chip)
+
+    expected_mhc_params = _expected_mhc_total_params(text_config)
+    hyper_connection = preset.hyper_connection
+    assert hyper_connection is not None
+    assert hyper_connection.kind == "mhc"
+    assert hyper_connection.num_streams == _require_int(text_config, "hc_mult")
+    assert hyper_connection.sinkhorn_iters == _require_int(
+        text_config, "hc_sinkhorn_iters"
+    )
+    assert models.hyper_connection_total_params(preset) == expected_mhc_params
+
+    profile_without_hc = models.finalize_model_profile(
+        replace(preset, layer_families=(), hyper_connection=None, residual_streams=1)
+    )
     assert (
-        split_batch_whole_step.step_achievable_us
-        > split_batch_per_op.step_achievable_us
+        roofline.compute_decoder_param_count(preset)
+        - roofline.compute_decoder_param_count(profile_without_hc)
+        == expected_mhc_params
     )
-    assert split_batch_report.recommended_scope == "single_layer"
+
+    fast_io_chip = replace(
+        tpu7x_chip,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        bf16_flops_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        int8_flops_per_s=UNBOUNDED_RATE,
+    )
+    workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=16,
+        context=CONTEXT_4K,
+        tp=1,
+        dp=DP_8,
+        ep=EP_8,
+        dispatch_regime="zero_floor",
+        op_overhead_us=0.0,
+    )
+    assert scope_by_name(
+        advisor.advise(preset, workload, fast_io_chip), "per_op"
+    ).compute_us > (
+        scope_by_name(
+            advisor.advise(profile_without_hc, workload, fast_io_chip), "per_op"
+        ).compute_us
+    )
+    assert (
+        vmem.compute_per_token_vmem_bytes(preset, workload)["residual_buffer_bytes"]
+        > vmem.compute_per_token_vmem_bytes(profile_without_hc, workload)[
+            "residual_buffer_bytes"
+        ]
+    )
 
 
-def test_advise_regimes_qwen38_preserves_explicit_ple_hbm_override() -> None:
-    """Verify explicit PLE HBM residency override survives prefill preset routing."""
-    sweep = advisor.advise_regimes(
-        "qwen3.8-flash-next",
-        "tpu7x",
-        options=advisor.RegimeSweepOptions(
-            base_workload=advisor.WorkloadSpec(
-                host_table_hbm_overrides=(("ple", True),)
-            )
+def test_deepseek_v41_engram_hbm_first_and_ced_fusion_breaks() -> None:
+    """Verify Engram CPU offload vs HBM-first override and CED half-depth break."""
+    text_config = _load_snapshot_text_config("deepseek-v4.1-flash")
+    preset = models.resolve_model_profile("deepseek-v4.1-flash")
+    num_layers = _require_int(text_config, "num_hidden_layers")
+    engram_layers, engram_table_bytes, per_table_h2d_bytes = _expected_engram_geometry(
+        text_config
+    )
+    engram_l1_layer, engram_l14_layer = engram_layers
+    engram_l1_bytes, engram_l14_bytes = engram_table_bytes
+    engram_layer1_spec, engram_layer14_spec = preset.host_tables
+    assert engram_layer1_spec.name == f"engram_l{engram_l1_layer}"
+    assert engram_layer1_spec.layers == (engram_l1_layer,)
+    assert engram_layer1_spec.table_bytes_total == engram_l1_bytes
+    assert engram_layer1_spec.hbm_resident is False
+    assert engram_layer1_spec.shard_axis == "dp_local"
+    assert engram_layer14_spec.name == f"engram_l{engram_l14_layer}"
+    assert engram_layer14_spec.layers == (engram_l14_layer,)
+    assert engram_layer14_spec.table_bytes_total == engram_l14_bytes
+    assert engram_layer14_spec.hbm_resident is False
+
+    tpu7x_chip = advisor.resolve_chip_spec("tpu7x")
+    cpu_offload_workload = advisor.WorkloadSpec(
+        phase="decode", batch=BATCH_8, context=CONTEXT_4K, tp=1, dp=DP_8, ep=EP_8
+    )
+    hbm_first_table_workload = replace(
+        cpu_offload_workload, host_table_hbm_overrides=(("engram_l1", True),)
+    )
+
+    cpu_h2d = sum(
+        host_table.h2d_bytes_per_token
+        for host_table in preset.host_tables
+        if not vmem.effective_host_table_hbm_resident(host_table, cpu_offload_workload)
+    )
+    first_h2d = sum(
+        host_table.h2d_bytes_per_token
+        for host_table in preset.host_tables
+        if not vmem.effective_host_table_hbm_resident(
+            host_table, hbm_first_table_workload
+        )
+    )
+    assert cpu_h2d == len(engram_layers) * per_table_h2d_bytes
+    assert first_h2d == per_table_h2d_bytes
+
+    expected_cpu_groups = (
+        engram_l1_layer,
+        engram_l14_layer - engram_l1_layer,
+        num_layers - engram_l14_layer,
+    )
+    cpu_breaks = vmem.active_fusion_break_layers(preset, cpu_offload_workload)
+    assert cpu_breaks == engram_layers
+    assert (
+        vmem.fusion_break_layer_groups(preset.num_layers, cpu_breaks)
+        == expected_cpu_groups
+    )
+    remaining_breaks = (engram_l14_layer,)
+    assert (
+        vmem.active_fusion_break_layers(preset, hbm_first_table_workload)
+        == remaining_breaks
+    )
+
+    cpu_offload_report = advisor.advise(preset, cpu_offload_workload, tpu7x_chip)
+    hbm_first_table_report = advisor.advise(
+        preset, hbm_first_table_workload, tpu7x_chip
+    )
+    expected_l1_rank_gb = engram_l1_bytes / (DP_8 * BYTES_PER_GB)
+    assert (
+        hbm_first_table_report.hbm_used_gb - cpu_offload_report.hbm_used_gb
+    ) == pytest.approx(expected_l1_rank_gb, abs=_hbm_diff_tolerance_gb())
+    assert (
+        "fusion_break" in scope_by_name(hbm_first_table_report, "whole_step").blockers
+    )
+    assert scope_by_name(cpu_offload_report, "layer_group").ops_per_step == len(
+        expected_cpu_groups
+    )
+    assert (
+        scope_by_name(hbm_first_table_report, "layer_group").ops_per_step
+        == len(remaining_breaks) + 1
+    )
+
+    half_depth_divisor = 2
+    expected_ced_boundary = num_layers // half_depth_divisor
+    prefill_full_workload = advisor.WorkloadSpec(
+        phase="prefill",
+        batch=BATCH_8,
+        isl=PREFILL_WINDOW_1K,
+        tp=1,
+        dp=DP_8,
+        ep=EP_8,
+        execution="full",
+    )
+    prefill_ced_workload = replace(prefill_full_workload, execution="ced")
+    assert expected_ced_boundary not in vmem.active_fusion_break_layers(
+        preset, prefill_full_workload
+    )
+    assert expected_ced_boundary in vmem.active_fusion_break_layers(
+        preset, prefill_ced_workload
+    )
+
+
+@dataclass(frozen=True)
+class CoreReadinessCase:
+    """Expected verify core-readiness blockers and optional scaling assertions."""
+
+    workload: advisor.WorkloadSpec
+    expected_blockers: tuple[str, ...]
+    expected_active_tokens: int | None = None
+    expected_recommended_scope: str | None = None
+    expect_whole_step_faster: bool = False
+    expect_whole_step_fusion_break: bool = False
+    split_batch: int | None = None
+    expect_dp_sweep_alignment: int | None = None
+
+
+CORE_READINESS_CASES: dict[str, CoreReadinessCase] = {
+    "qwen3.8-flash-next": CoreReadinessCase(
+        workload=advisor.WorkloadSpec(
+            phase="verify",
+            batch=BATCH_8,
+            spec_tokens=3,
+            context=CONTEXT_4K,
+            tp=TP_EP_8,
+            ep=TP_EP_8,
+            dcp=DCP_4,
         ),
+        expected_blockers=("family_not_in_core", "kv_or_state_dtype_not_in_core"),
+        expected_recommended_scope="whole_step",
+        expect_whole_step_faster=True,
+        split_batch=64,
+    ),
+    "deepseek-v4.1-flash": CoreReadinessCase(
+        workload=advisor.WorkloadSpec(
+            phase="verify",
+            batch=BATCH_8,
+            spec_tokens=SPEC_TOKENS_5,
+            context=CONTEXT_4K,
+            tp=1,
+            dp=DP_8,
+            ep=EP_8,
+        ),
+        expected_blockers=(
+            "all_to_all_not_in_core",
+            "family_not_in_core",
+            "dtype_not_in_core",
+        ),
+        expected_active_tokens=SPEC_TOKENS_5 + 1,
+        expected_recommended_scope="layer_group",
+        expect_whole_step_fusion_break=True,
+        expect_dp_sweep_alignment=DP_8,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "preset_slug",
+    [
+        pytest.param("qwen3.8-flash-next", id="qwen38-fp32-gdn"),
+        pytest.param("deepseek-v4.1-flash", id="deepseek-v41-dp8-rounding"),
+    ],
+)
+def test_flash_verify_core_readiness_and_batch_scaling(preset_slug: str) -> None:
+    """Verify Flash verify workloads separate physics scope from core limits."""
+    preset = models.resolve_model_profile(preset_slug)
+    case = CORE_READINESS_CASES[preset_slug]
+    report_data = advisor.advise(preset, case.workload, "tpu7x")
+    whole_step = scope_by_name(report_data, "whole_step")
+    per_op = scope_by_name(report_data, "per_op")
+    assert report_data.hbm_fits is True
+    assert report_data.core_support == "outside_core_limits"
+    assert report_data.core_ready is False
+    assert report_data.core_ready_scope == "per_op"
+    for expected_blocker in case.expected_blockers:
+        assert expected_blocker in report_data.core_blockers
+    if case.expected_active_tokens is not None:
+        assert report_data.active_tokens == case.expected_active_tokens
+    if case.expected_recommended_scope is not None:
+        assert report_data.recommended_scope == case.expected_recommended_scope
+    if case.expect_whole_step_faster:
+        assert whole_step.step_achievable_us < per_op.step_achievable_us
+    if case.expect_whole_step_fusion_break:
+        assert "fusion_break" in whole_step.blockers
+
+    if case.split_batch is not None:
+        assert whole_step.num_vmem_splits == 1
+        split_workload = replace(
+            case.workload,
+            batch=case.split_batch,
+            max_rows_per_call=case.split_batch,
+        )
+        split_report = advisor.advise(preset, split_workload, "tpu7x")
+        split_whole = scope_by_name(split_report, "whole_step")
+        split_per_op = scope_by_name(split_report, "per_op")
+        assert split_whole.num_vmem_splits > 1
+        assert split_whole.step_achievable_us > split_per_op.step_achievable_us
+        assert split_report.recommended_scope == "single_layer"
+
+    if case.expect_dp_sweep_alignment is not None:
+        sweep = advisor.advise_regimes(preset, "tpu7x")
+        assert all(
+            int(str(entry.workload["batch"])) % case.expect_dp_sweep_alignment == 0
+            for entry in sweep.regimes
+        )
+        saturation_entry = next(
+            entry
+            for entry in sweep.regimes
+            if entry.label.startswith("Decode Saturated")
+        )
+        assert saturation_entry.workload["batch"] == constants.SATURATION_BATCH_CAP
+
+
+@pytest.mark.parametrize(
+    ("preset_slug", "base_workload", "workload_key", "expected_value", "phase_filter"),
+    [
+        pytest.param(
+            "qwen3.8-flash-next",
+            advisor.WorkloadSpec(host_table_hbm_overrides=(("ple", True),)),
+            "host_table_hbm_overrides",
+            (("ple", True),),
+            "prefill",
+            id="qwen38-ple-hbm-override",
+        ),
+        pytest.param(
+            "deepseek-v4.1-flash",
+            advisor.WorkloadSpec(execution="full"),
+            "execution",
+            "full",
+            None,
+            id="deepseek-v41-full-execution",
+        ),
+    ],
+)
+def test_flash_advise_regimes_preserves_explicit_override(
+    preset_slug: str,
+    base_workload: advisor.WorkloadSpec,
+    workload_key: str,
+    expected_value: object,
+    phase_filter: str | None,
+) -> None:
+    """Verify explicit workload overrides survive deployment preset routing."""
+    sweep = advisor.advise_regimes(
+        preset_slug,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(base_workload=base_workload),
     )
     assert sweep.prefill_parallelism is not None
-    assert sweep.prefill_parallelism.host_table_hbm_overrides == (("ple", True),)
-    prefill_entries = [
-        entry for entry in sweep.regimes if entry.workload.get("phase") == "prefill"
+    if workload_key == "execution":
+        assert sweep.parallelism.execution == expected_value
+        assert sweep.prefill_parallelism.execution == expected_value
+        assert sweep.saturation_parallelism is not None
+        assert sweep.saturation_parallelism.execution == expected_value
+    else:
+        assert sweep.prefill_parallelism.host_table_hbm_overrides == expected_value
+    matching_entries = [
+        entry
+        for entry in sweep.regimes
+        if phase_filter is None or entry.workload.get("phase") == phase_filter
     ]
-    assert prefill_entries
-    for entry in prefill_entries:
-        assert entry.workload["host_table_hbm_overrides"] == (("ple", True),)
+    assert matching_entries
+    for entry in matching_entries:
+        assert entry.workload[workload_key] == expected_value

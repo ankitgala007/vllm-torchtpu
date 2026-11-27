@@ -195,6 +195,10 @@ KDA_MODEL_TYPES: frozenset[str] = frozenset({"kimi_linear"})
 FP32_RECURRENT_STATE_MODEL_TYPES: frozenset[str] = KDA_MODEL_TYPES | frozenset(
     {"qwen4_exp"}
 )
+# Model types whose Chunked Encoder-Decoder (CED) boundary sits at half depth
+# (num_hidden_layers // 2) when HuggingFace config omits ced_boundary (matches
+# data/presets/models.json deepseek-v4.1-flash ced_boundary=20 at 40 layers).
+CED_HALF_DEPTH_MODEL_TYPES: frozenset[str] = frozenset({"deepseek_v41"})
 SUPPORTED_ONCHIP_FAMILIES: frozenset[str] = frozenset(
     {
         "gqa",
