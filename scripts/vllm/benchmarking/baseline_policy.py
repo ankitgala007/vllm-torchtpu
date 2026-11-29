@@ -26,12 +26,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 from typing import Any, NamedTuple
 
 # Guards exactly-at-threshold gate comparisons against binary floating-point
 # error (e.g. 0.88 - 0.90 == -0.020000000000000018, not -0.02).
 FLOAT_EPSILON = 1e-9
+
+# One perf benchmark cell's result file: isl<I>_osl<O>_c<C>.json.
+RESULT_FILENAME_RE = re.compile(r"^isl(\d+)_osl(\d+)_c(\d+)\.json$")
 
 POLICY_KEY = "_policy"
 DEVELOPMENT = "development"

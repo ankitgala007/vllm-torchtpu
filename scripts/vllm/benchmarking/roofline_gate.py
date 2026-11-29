@@ -54,14 +54,16 @@ def add_roofline_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--config-name",
-        help="The config to look up in --roofline-targets.",
+        help="The config to look up in --roofline-targets, or the label for "
+        "--agentx-gpu-reference.",
     )
     parser.add_argument(
         "--chips",
         type=int,
         default=None,
-        help="Physical chips serving the run, for --roofline-targets. "
-        "Default: the config's num_chips in that file.",
+        help="Physical chips serving the run, for --roofline-targets or "
+        "--agentx-gpu-reference. Default for roofline: the config's num_chips "
+        "in that file.",
     )
     parser.add_argument(
         "--prefill-chips",
@@ -89,27 +91,6 @@ def add_roofline_args(parser: argparse.ArgumentParser) -> None:
         help="Perf check mode: enforce --min-roofline-ratio on status=='unverified' "
         "roofline cells too.",
     )
-
-
-def validate_roofline_flags(
-    parser: argparse.ArgumentParser, args: argparse.Namespace
-) -> None:
-    """Enforce companion-flag requirements for roofline flags."""
-    if args.roofline_targets is None:
-        for flag, value in (
-            ("--config-name", args.config_name),
-            ("--chips", args.chips),
-            ("--prefill-chips", args.prefill_chips),
-            ("--decode-chips", args.decode_chips),
-        ):
-            if value is not None:
-                parser.error(f"{flag} requires --roofline-targets")
-    elif not args.config_name:
-        parser.error("--config-name is required with --roofline-targets")
-    if args.min_roofline_ratio is not None and args.roofline_targets is None:
-        parser.error("--min-roofline-ratio requires --roofline-targets")
-    if args.enforce_unverified_rooflines and args.min_roofline_ratio is None:
-        parser.error("--enforce-unverified-rooflines requires --min-roofline-ratio")
 
 
 class RooflineCellTarget(NamedTuple):
