@@ -14,27 +14,37 @@
 """QSA (query-selected sparse attention) PyTorch modules for Qwen4Exp.
 
 Follows the HF reference (``Qwen4ExpTextQSAIndexer``, ``Qwen4ExpTextAttention``).
-The sparse kernel op lives in ``ops/qsa.py`` so optimized Pallas/Tokamax
-backends can be swapped in without changing model or weight wiring.
+The sparse custom-op bridge lives in ``adapter/qsa.py`` and the pure JAX kernel
+in ``kernels/qsa.py`` so optimized Pallas/Tokamax backends can be swapped in
+without changing model or weight wiring.
 """
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 from torch import nn
-from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
-from vllm.config import CacheConfig, ModelConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu.models.qwen4_exp.ops.qsa import qsa_attention
+from vllm_torchtpu.models.qwen4_exp.adapter.qsa import qsa_attention
+from vllm_torchtpu.models.qwen4_exp.ops.rope import apply_partial_rope
+
+if TYPE_CHECKING:
+    from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
+    from vllm.config import CacheConfig, ModelConfig
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+
+class _QSAAttnMetadata(Protocol):
+    query_start_loc: torch.Tensor
+    seq_lens: torch.Tensor
+    block_tables: torch.Tensor
 
 
 class Qwen4ExpQSAAttention(Qwen3NextAttention):
@@ -52,7 +62,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention):
         # The Qwen3-Next layer reads only fields the Qwen4Exp text config also
         # has; the transformers class just does not subclass Qwen3NextConfig.
         super().__init__(
-            cast(Qwen3NextConfig, config),
+            cast("Qwen3NextConfig", config),
             model_config=model_config,
             cache_config=cache_config,
             quant_config=quant_config,
@@ -134,11 +144,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention):
         index_q, raw_keys = self.indexer(hidden_states, positions, cos_sin_cache)
         attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict)
-        metadata: Any = attn_metadata[self.attn.layer_name]
+        metadata = cast("_QSAAttnMetadata", attn_metadata[self.attn.layer_name])
         kv_scales = torch.stack(
             [
-                cast(torch.Tensor, self.attn._k_scale),
-                cast(torch.Tensor, self.attn._v_scale),
+                # Upstream vLLM Attention stores KV scales on private buffers.
+                cast("torch.Tensor", self.attn._k_scale),  # noqa: SLF001
+                cast("torch.Tensor", self.attn._v_scale),  # noqa: SLF001
             ]
         ).float()
         out = qsa_attention(
@@ -203,20 +214,4 @@ class Qwen4ExpQSAIndexer(nn.Module):
         qk, _ = self.index_qk_proj(hidden_states)
         q, raw_keys = qk.split([self.num_heads * self.head_dim, self.head_dim], -1)
         q = self.q_layernorm(q.reshape(-1, self.num_heads, self.head_dim))
-        return _apply_partial_rope(q, positions, cos_sin_cache), raw_keys
-
-
-def _apply_partial_rope(
-    x: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor
-) -> torch.Tensor:
-    """NeoX RoPE on the first ``cos_sin_cache.shape[-1]`` dims of ``x``.
-
-    ``x`` is [num_tokens, heads, dim]; ``cos_sin_cache`` [max_pos, rotary_dim]
-    holds cos then sin, as vLLM's RotaryEmbedding builds it.
-    """
-    rotary_dim = cos_sin_cache.shape[-1]
-    cos, sin = cos_sin_cache[positions].float().unsqueeze(1).chunk(2, dim=-1)
-    rot, rest = x[..., :rotary_dim].float(), x[..., rotary_dim:]
-    x1, x2 = rot.chunk(2, dim=-1)
-    rot = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
-    return torch.cat([rot.to(x.dtype), rest], dim=-1)
+        return apply_partial_rope(q, positions, cos_sin_cache), raw_keys
