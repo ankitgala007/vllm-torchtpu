@@ -203,6 +203,8 @@ def measured_fa_layout_fingerprint(
     unit_bytes = gdn_state_unit_bytes(manifest)
     if unit_bytes:
         payload["gdn_state_unit_bytes"] = unit_bytes
+    if tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT is not None:
+        payload["gdn_recurrent_state_format"] = tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT
     return canonical_layout_fingerprint(payload), payload
 
 

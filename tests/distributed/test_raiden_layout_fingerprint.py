@@ -527,3 +527,37 @@ def test_glm_stage_without_indexer_fingerprints_like_every_layer():
     assert stage_fp == full_fp
     assert set(full_payload["layouts"]) == {"mla.nope", "mla.rope"}
     assert fingerprint(full)[0] != full_fp
+
+
+def test_fa_layout_fingerprint_includes_recurrent_state_format_when_set(monkeypatch):
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+    monkeypatch.delenv("TPU_GDN_RECURRENT_STATE_FORMAT", raising=False)
+    manifest = _manifest()
+    versions = {"torch_tpu": "0.1.1.dev20260630090312", "libtpu": "0.0.42.1"}
+    layout = ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 8)
+
+    default_fp, default_payload = rlf.measured_fa_layout_fingerprint(
+        manifest,
+        layout_getter=lambda _t: layout,
+        package_version=versions.__getitem__,
+    )
+    assert "gdn_recurrent_state_format" not in default_payload
+
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "bf16")
+    bf16_fp, bf16_payload = rlf.measured_fa_layout_fingerprint(
+        manifest,
+        layout_getter=lambda _t: layout,
+        package_version=versions.__getitem__,
+    )
+    assert bf16_payload["gdn_recurrent_state_format"] == "bf16"
+    assert bf16_fp != default_fp
+
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    fp8_fp, fp8_payload = rlf.measured_fa_layout_fingerprint(
+        manifest,
+        layout_getter=lambda _t: layout,
+        package_version=versions.__getitem__,
+    )
+    assert fp8_payload["gdn_recurrent_state_format"] == "fp8"
+    assert fp8_fp != default_fp
+    assert fp8_fp != bf16_fp
