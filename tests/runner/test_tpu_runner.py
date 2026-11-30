@@ -2874,6 +2874,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         "_record_input_staging_fence",
         "_wait_input_staging_fence",
         "_pp_take_topk_indices",
+        "_prompt_logprob_rows_per_call",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     bt = MagicMock()
@@ -3510,6 +3511,39 @@ def test_relayout_tables_reaches_the_draft_model(monkeypatch):
     monkeypatch.setattr(envs, "TPU_ROPE_CACHE_ROW_MAJOR", False)
     monkeypatch.setattr(envs, "TPU_MOE_HASH_TABLE_ROW_MAJOR", False)
     TPUModelRunner._relayout_tables(runner, draft_model)
+    assert seen == []
+
+
+def test_patch_rope_in_graph_skips_none_and_counts_shared_tier1_once(
+    monkeypatch, caplog
+):
+    import logging
+
+    from vllm_torchtpu import rope_patch
+
+    seen: list[torch.nn.Module] = []
+
+    def fake_patch(model: torch.nn.Module, *, allow_table_recovery: bool) -> int:
+        # Serving converts only classes with a spec, never recovered tables.
+        assert allow_table_recovery is False
+        seen.append(model)
+        return 1
+
+    monkeypatch.setattr(rope_patch, "patch_in_graph_rotary_embedding", fake_patch)
+    runner = MagicMock(spec=TPUModelRunner)
+    shared_tier1 = torch.nn.Module()
+    shared_tier1._tpu_in_graph_tier1 = True
+    target_model = torch.nn.ModuleDict({"shared": shared_tier1})
+    draft_model = torch.nn.ModuleDict({"shared": shared_tier1})
+
+    with caplog.at_level(logging.INFO, logger="vllm.vllm_torchtpu.runner.tpu_runner"):
+        TPUModelRunner._patch_rope_in_graph(runner, target_model, None, draft_model)
+
+    assert seen == [target_model, draft_model]
+    assert "1 Tier-1 and 2 Tier-2 rotary module(s)" in caplog.text
+
+    seen.clear()
+    TPUModelRunner._patch_rope_in_graph(runner, None)
     assert seen == []
 
 
@@ -4407,6 +4441,62 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
 
 
+def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
+    monkeypatch, caplog
+):
+    """When `tpu_rope_in_graph` removes raw tensor caches, skip the warning."""
+    import logging
+
+    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+
+    from vllm_torchtpu import rope_in_graph
+
+    rope = _bare_rope(RotaryEmbedding, 128)
+    rope._buffers.pop("cos_sin_cache", None)
+    rope.cos_sin_cache = rope_in_graph.InGraphCosSinCache(
+        [rope_in_graph.CosSinSegment(0, 128, (1.0, 0.5, 0.25, 0.125))],
+        torch.float32,
+        128,
+        8,
+    )
+    model = torch.nn.ModuleDict({"rope": rope})
+
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.model = model
+    runner.speculative_config = None
+    runner.model_config = SimpleNamespace(
+        is_multimodal_model=False, multimodal_config=None, max_model_len=32
+    )
+
+    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": True})
+    with caplog.at_level(
+        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+    ):
+        runner._truncate_rope_caches(model)
+    assert "no position-indexed rope cache" not in caplog.text
+
+    caplog.clear()
+    runner.vllm_config = SimpleNamespace(additional_config={})
+    with caplog.at_level(
+        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+    ):
+        runner._truncate_rope_caches(model)
+    assert "no position-indexed rope cache" in caplog.text
+
+
+def test_iter_unique_modules_visits_shared_modules_once():
+    shared = torch.nn.Linear(2, 2, bias=False)
+    a = torch.nn.ModuleDict({"shared": shared, "only_a": torch.nn.Identity()})
+    b = torch.nn.ModuleDict({"shared": shared, "only_b": torch.nn.Identity()})
+
+    visited = list(runner_utils_module.iter_unique_modules(a, b))
+    ids = [id(mod) for _, mod in visited]
+    assert len(ids) == len(set(ids))
+    assert id(shared) in ids
+    assert id(a["only_a"]) in ids
+    assert id(b["only_b"]) in ids
+
+
 class TestLogitsAtDpVocabRows:
     """TPU_DP_VOCAB_PARALLEL: every logits batch reaches the compiled logits
     program at the step's DP-wide request bucket, padded and sliced outside
@@ -4469,23 +4559,26 @@ class TestLogitsAtDpVocabRows:
         assert runner.seen[0] is indices
         assert got.shape == (8, 1)
 
-    @pytest.mark.parametrize("dp_vocab, rows", [(True, 16), (False, 4)])
+    @pytest.mark.parametrize("dp_vocab, rows", [(True, 32), (False, 16)])
     def test_idle_dummy_chunk_enters_logits_at_the_dp_vocab_rows(
         self, monkeypatch, dp_vocab, rows
     ):
         """An idle DP engine's dummy chunk must enter the logits program at the
         row count busy engines pad to (`_dp_vocab_logits_rows`, the bucket
         checked above), or the lm_head's cross-engine collectives see different
-        shapes and hang. Without the flag it keeps its own request count."""
+        shapes and hang. Without the flag it uses the precompiled request
+        bucket for the token chunk (`_prompt_logprob_rows_per_call`) rather
+        than the raw `num_reqs`."""
         seen = []
         runner = _dummy_run_stand_in(
             monkeypatch, lambda **kw: (torch.zeros((16, 8)), None)
         )
+        runner.max_num_reqs = 32
         runner.compute_selected_logits = lambda out, idx: seen.append(idx.shape[0])
         runner._dp_vocab_logits = dp_vocab
-        runner._dp_vocab_logits_rows = lambda: 16
+        runner._dp_vocab_logits_rows = lambda: 32
         TPUModelRunner._dummy_run(
-            runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+            runner, num_tokens=16, num_reqs=24, num_blocks=4, dp_lockstep=True
         )
         assert seen == [rows]
 
