@@ -92,9 +92,10 @@ RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
 
 ARG EXPERIMENTAL_RVLLM_DOWNLOAD_URL
 WORKDIR /out
-# TODO: support private gs:// buckets; a gs:// location is fetched over public
-# HTTPS.
-RUN set -e; \
+# TODO: support private gs:// buckets without a BuildKit secret; when
+# gcloud_token is absent, a gs:// location is fetched over public HTTPS.
+RUN --mount=type=secret,id=gcloud_token \
+    set -e; \
     url="${EXPERIMENTAL_RVLLM_DOWNLOAD_URL%/}"; \
     case "${url}" in \
       https://*) ;; \
@@ -102,8 +103,20 @@ RUN set -e; \
       "") echo "EXPERIMENTAL_RVLLM_DOWNLOAD_URL must be set when WITH_EXPERIMENTAL_RVLLM=true" >&2; exit 1 ;; \
       *) echo "EXPERIMENTAL_RVLLM_DOWNLOAD_URL must be https:// or gs://: ${url}" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL "${url}/metadata.json" -o /tmp/rvllm-metadata.json; \
-    curl -fsSL "${url}/rvllm" -o /out/rvllm; \
+    AUTH_HEADER=""; \
+    if [ -s /run/secrets/gcloud_token ]; then \
+      TOKEN="$(cat /run/secrets/gcloud_token)"; \
+      AUTH_HEADER="header = \"Authorization: Bearer ${TOKEN}\""; \
+    fi; \
+    curl_fetch() { \
+      if [ -n "${AUTH_HEADER}" ]; then \
+        printf '%s\n' "${AUTH_HEADER}" | curl -fsSL -K - "$1" -o "$2"; \
+      else \
+        curl -fsSL "$1" -o "$2"; \
+      fi; \
+    }; \
+    curl_fetch "${url}/metadata.json" /tmp/rvllm-metadata.json; \
+    curl_fetch "${url}/rvllm" /out/rvllm; \
     sha="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sha256"])' /tmp/rvllm-metadata.json)"; \
     echo "${sha}  /out/rvllm" | sha256sum -c -; \
     rm /tmp/rvllm-metadata.json; \

@@ -87,10 +87,15 @@ if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
   exit 0
 fi
 
+RVLLM_ARGS=()
+if [ "${TARGET}" = "dev" ]; then
+  RVLLM_ARGS=(--experimental-rvllm-url "${EXPERIMENTAL_RVLLM_URL:-gs://tpu-commons-ci/rvllm/releases/latest}")
+fi
+
 if [ -z "${CANARY_LEG}" ]; then
   echo "--- Building Docker Image: ${BASE_IMAGE_TAG} (target: ${TARGET})"
   # Run build_image.sh and pass VLLM_COMMIT_HASH directly as a build argument
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
+  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" "${RVLLM_ARGS[@]}"
 
   # Publish image tag metadata for downstream test steps
   buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
@@ -142,7 +147,7 @@ esac
 echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
 if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then
   echo "Base image not found in registry. Building base image: ${BASE_IMAGE_TAG}"
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
+  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" "${RVLLM_ARGS[@]}"
   echo "Pushing base image to registry..."
   docker push "${BASE_IMAGE_TAG}"
 else

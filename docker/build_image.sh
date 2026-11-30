@@ -175,6 +175,25 @@ DOCKER_ARGS=(
   --build-arg EXPERIMENTAL_RVLLM_DOWNLOAD_URL="${EXPERIMENTAL_RVLLM_DOWNLOAD_URL}" \
 )
 
+if [ "${WITH_EXPERIMENTAL_RVLLM}" = "true" ]; then
+  if [ -z "${ACCESS_TOKEN:-}" ]; then
+    if command -v curl >/dev/null 2>&1; then
+      METADATA_TOKEN_JSON="$(curl -sf -H "Metadata-Flavor: Google" \
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" \
+        || true)"
+      ACCESS_TOKEN="$(printf '%s' "${METADATA_TOKEN_JSON}" | \
+        sed -nE 's/.*"access_token"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')"
+    fi
+    if [ -z "${ACCESS_TOKEN:-}" ] && command -v gcloud >/dev/null 2>&1; then
+      ACCESS_TOKEN="$(gcloud auth print-access-token 2>/dev/null || true)"
+    fi
+  fi
+  if [ -n "${ACCESS_TOKEN:-}" ]; then
+    export ACCESS_TOKEN
+    DOCKER_ARGS+=(--secret "id=gcloud_token,env=ACCESS_TOKEN")
+  fi
+fi
+
 # Run docker build
 DOCKER_BUILDKIT=1 docker build "${DOCKER_ARGS[@]}" "${REPO_ROOT}"
 
