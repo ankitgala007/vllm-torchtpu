@@ -53,10 +53,12 @@ NUM_SPEC = 3
 # accepted in 15, 10, 9 and 9 of 43 verify steps.
 DRAFT_NOISE = 0.28
 # The prompts that stay inside one cache block with their continuation.
-# The 1000-token prompt's logprobs differed between the two runs by up to
-# 0.08, from the first generated token on, so before any draft was verified.
-# Serving with MTP changes the block size and the per-step token budget, and
-# with them how that prompt is prefilled. The cause is not isolated further.
+# Serving with MTP raises the cache block size and takes 1 + K tokens per
+# running request out of each step's token budget, so a longer prompt is
+# prefilled in different chunks. The model's logprobs depend on where those
+# chunks end, with or without MTP: without MTP, moving the 1000-token
+# prompt's chunk ends to the ones MTP gives changed its logprobs by up to
+# 0.08.
 SAME_LOGPROB_PROMPTS = 3
 # On TPU the two runs agreed exactly on these prompts, and a PLE checkpoint
 # read from the wrong slot moved their logprobs by 0.1 or more.
